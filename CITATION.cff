@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+title: >-
+  Precision Medicine as Public Health Infrastructure: A Statistical and
+  Biological Case Study for Individualized Pharmacogenomic Testing
+message: If you use this software or its findings, please cite it as below.
+type: software
+authors:
+  - family-names: Meethal Kandy
+    given-names: Ajaynath
+  - family-names: Thalwal
+    given-names: Nishant
+abstract: >-
+  A reproducible pipeline from raw 1000 Genomes sequence data to a
+  health-economic evaluation of universal pre-emptive pharmacogenomic
+  screening, across a 12-gene CPIC Level 1A panel and five superpopulations
+  (161,330 variant-level records). Establishes that metabolizer phenotype is
+  significantly stratified by ancestry, that machine learning cannot safely
+  substitute for direct genotyping, and that ancestry is not a reliable proxy
+  for individual metabolic risk; then evaluates the cost-effectiveness of
+  panel-based testing with an individual-level state-transition microsimulation.
+keywords:
+  - pharmacogenomics
+  - precision medicine
+  - CPIC
+  - 1000 Genomes Project
+  - health economics
+  - cost-effectiveness analysis
+  - microsimulation
+license: MIT

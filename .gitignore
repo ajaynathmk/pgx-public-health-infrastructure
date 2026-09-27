@@ -1,0 +1,58 @@
+# ── Large data: never committed. See data/README.md to regenerate. ─────────────
+*.bam
+*.bai
+*.cram
+*.crai
+*.vcf
+*.vcf.gz
+*.vcf.gz.tbi
+*.fa
+*.fa.fai
+*.fasta
+data/raw/
+data/processed/*
+data/interim/
+Reference/
+Metadata/
+Results/
+# Intermediate + final annotated datasets (20–55 MB each)
+Final_Annotated_Dataset*.tsv
+Final_Dataset_with_Demographics*.tsv
+Master_Aldy_Dataset*.tsv
+output_imputed*.tsv
+12_Gene_polyphen_added.tsv
+Enriched.csv
+cleaned_dataset*.csv
+# but keep the committed sample + reference tables
+!data/samples/*.tsv
+!data/processed/.gitkeep
+!data/reference/**/*.tsv
+
+# ── R ─────────────────────────────────────────────────────────────────────────
+.Rproj.user/
+.Rhistory
+.RData
+.RDataTmp*
+.Ruserdata
+*.Rproj
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+*.egg-info/
+
+# ── OS / editor ───────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# ── Logs & scratch ────────────────────────────────────────────────────────────
+logs/
+*.log
+scratch/

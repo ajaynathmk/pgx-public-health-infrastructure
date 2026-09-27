@@ -1,0 +1,32 @@
+# Conda environment for the full pipeline, including the command-line tools.
+#   conda env create -f environment.yml
+#   conda activate pgx
+name: pgx
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.11
+  - pip
+  # ── pipeline CLI tools ──
+  - samtools
+  - bcftools
+  - htslib          # tabix
+  - parallel
+  - wget
+  - curl
+  # ── analysis ──
+  - pandas>=2.0
+  - numpy>=1.24
+  - scipy>=1.10
+  - scikit-learn>=1.3
+  - matplotlib>=3.7
+  - seaborn>=0.12
+  - jupyterlab>=4.0
+  - ipykernel
+  - rpy2>=3.5
+  - pip:
+      - umap-learn>=0.5.4
+      - aldy>=4.0        # star-allele caller; pip-only
+# Ensembl VEP is NOT installed here — it runs from the Docker image
+#   ensemblorg/ensembl-vep:latest   (see 01_data_acquisition/02_setup_vep_cache.sh)

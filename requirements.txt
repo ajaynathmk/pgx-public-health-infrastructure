@@ -1,0 +1,16 @@
+# Python dependencies — analysis stages 2–4 and 6a
+# Developed on Python 3.10 / 3.11
+
+pandas>=2.0
+numpy>=1.24
+scipy>=1.10
+scikit-learn>=1.3
+matplotlib>=3.7
+seaborn>=0.12
+umap-learn>=0.5.4
+jupyterlab>=4.0
+ipykernel>=6.25
+
+# rpy2 lets the submitted notebook run its %%R cells inline.
+# Needs a working R installation on PATH; skip it if you run the R scripts separately.
+rpy2>=3.5

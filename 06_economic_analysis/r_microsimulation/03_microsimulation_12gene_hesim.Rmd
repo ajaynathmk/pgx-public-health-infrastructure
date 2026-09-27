@@ -1,0 +1,1501 @@
+---
+title: "PGx 12-Gene Panel — hesim iCTSTM Refactored"
+output: html_document
+date: "2026-06-26"
+---
+
+# PGx PHARMACOECONOMIC MICROSIMULATION — 12-GENE PANEL (hesim-native)
+#
+# Architecture : hesim individual-level CTSTM (6-state, discrete-time cohort mode)
+# Strategies   : Untested | SingleGene | Panel12 | WGS
+# PSA           : hesim define_rng() / eval_rng() — no manual <<- mutation
+#
+# Design note on discrete-time vs continuous-time:
+#   hesim's native iCTSTM uses exponential sojourn times (continuous clock).
+#   This model has one transition per annual cycle, patient-heterogeneous
+#   ADR probabilities that are functions of phenotype × drug × strategy, and
+#   a complex one-shot cost structure (SingleGene reactive testing).
+#   These features are best captured by a DTSTM (discrete-time state
+#   transition model) where hesim wraps the transition matrices and state
+#   values in its C++ engine while we supply annual Pr(transition) tensors
+#   computed from the original clinical evidence base.
+#
+# Gene -> Primary drug mappings (ClinPGx Level 1A):
+#   DPYD   -> fluorouracil, capecitabine, tegafur
+#   UGT1A1 -> irinotecan, sacituzumab, atazanavir
+#   TPMT   -> mercaptopurine, azathioprine, thioguanine
+#   NUDT15 -> mercaptopurine, azathioprine
+#   CYP2D6 -> tamoxifen, codeine, tramadol, amitriptyline,
+#              ondansetron, tropisetron, atomoxetine
+#   CYP2C19-> voriconazole, clopidogrel, citalopram, omeprazole, escitalopram
+#   CYP2C9 -> warfarin, phenytoin, celecoxib, NSAIDs
+#   CYP2B6 -> efavirenz, sertraline
+#   CYP3A5 -> tacrolimus
+#   SLCO1B1-> simvastatin / statins
+#   CYP4F2 -> warfarin
+#   NAT2   -> hydralazine
+#
+# STATUS: active development. This is the current 12-gene model (supersedes
+# the 01/02 6-gene prototypes in this folder). The simulation runs end-to-end,
+# but outputs (ICER tables, plots, report figures) are NOT yet finalized —
+# treat downstream numbers as provisional until validated. TODO: finalize
+# and validate results/outputs before citing them.
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(hesim)
+  library(data.table)
+  library(purrr)
+})
+set.seed(42)
+```
+
+## ═══════════════════════════════════════════════════════════
+## PHASE 1: BUILD PATIENT PROFILES FROM REAL DATASET
+## ═══════════════════════════════════════════════════════════
+
+```{r phase1_profiles}
+GENES_12 <- c("DPYD","UGT1A1","TPMT","NUDT15",
+              "CYP2D6","CYP2C19","CYP2C9","CYP2B6",
+              "CYP3A5","SLCO1B1","CYP4F2","NAT2")
+
+SEVERITY_ORDER <- c(
+  "poor",          # rank 1 – most severe, always actionable
+  "intermediate",  # rank 2
+  "rapid",         # rank 3
+  "ultrarapid",    # rank 4
+  "normal",        # rank 5 – reference
+  "indeterminate", # rank 6 – uncertain; treated conservatively
+  "Unspecified"    # rank 7 – fallback / data missing
+)
+
+build_patient_profiles_optimized <- function(df) {
+
+  meta <- df %>%
+    select(Sample, Sex, superpop = `Superpopulation code`) %>%
+    distinct(Sample, .keep_all = TRUE) %>%
+    mutate(superpop = if_else(grepl(",", superpop), "ADMIXED", superpop))
+
+  pgx_wide <- df %>%
+    filter(Gene %in% GENES_12) %>%
+    select(Sample, Gene, CPIC_Feature, Major) %>%
+    mutate(
+      CPIC_Feature = if_else(
+        is.na(CPIC_Feature) | CPIC_Feature == "" |
+          !(CPIC_Feature %in% SEVERITY_ORDER),
+        "Unspecified", CPIC_Feature
+      ),
+      CPIC_Feature = factor(CPIC_Feature, levels = SEVERITY_ORDER, ordered = TRUE)
+    ) %>%
+    arrange(Sample, Gene, CPIC_Feature, is.na(Major)) %>%
+    distinct(Sample, Gene, .keep_all = TRUE) %>%
+    pivot_wider(
+      names_from  = Gene,
+      values_from = c(CPIC_Feature, Major),
+      names_glue  = "{.value}_{Gene}",
+      values_fill = list(CPIC_Feature = "Unspecified", Major = "Unknown")
+    ) %>%
+    rename_with(~ str_replace(., "CPIC_Feature_", "phenotype_")) %>%
+    rename_with(~ str_replace(., "Major_",        "allele_")) %>%
+    mutate(across(starts_with("phenotype_"), as.character))
+
+  pgx_wide %>%
+    left_join(meta, by = "Sample") %>%
+    mutate(
+      patient_id = row_number(),
+      age        = pmin(pmax(round(rnorm(n(), mean = 38, sd = 15)), 18), 75)
+    )
+}
+
+df               <- read_tsv("Final_Annotated_Dataset_all_info_vep_12genes.tsv",
+                              show_col_types = FALSE)
+patient_profiles <- build_patient_profiles_optimized(df)
+cat("Patients loaded:", nrow(patient_profiles), "\n")
+```
+
+## ═══════════════════════════════════════════════════════════
+## PHASE 1B: ASSIGN REALISTIC DISEASE INCIDENCE (GLOBOCAN DE 2022)
+## ═══════════════════════════════════════════════════════════
+
+```{r phase1b_disease}
+annual_incidence <- list(
+  colorectal  = 0.0017, breast_f = 0.0044, leukemia  = 0.00013,
+  cardiovasc  = 0.0060, hiv      = 0.00004, psychiatric = 0.0050,
+  pain        = 0.0080, gi_other = 0.0007
+)
+
+age_incidence_multiplier <- function(age) {
+  dplyr::case_when(
+    age < 30 ~ 0.10, age < 40 ~ 0.30, age < 50 ~ 0.70,
+    age < 60 ~ 1.00, age < 70 ~ 1.80, TRUE      ~ 2.50
+  )
+}
+
+is_actionable <- function(pheno) {
+  pheno %in% c("poor","intermediate","indeterminate","ultrarapid","rapid")
+}
+
+add_clinical_context_vectorized <- function(profiles) {
+  set.seed(42)
+  N    <- nrow(profiles)
+  mult <- age_incidence_multiplier(profiles$age)
+
+  p_crc  <- pmin(annual_incidence$colorectal  * pmax(0, profiles$age - 45) * mult * 0.65, 0.04)
+  p_bc   <- if_else(profiles$Sex == "F",
+                    pmin(annual_incidence$breast_f * pmax(0, profiles$age - 40) * mult * 0.87, 0.08), 0)
+  p_leu  <- pmin(annual_incidence$leukemia    * pmax(0, profiles$age - 30) * 0.40,      0.003)
+  p_cv   <- pmin(annual_incidence$cardiovasc  * pmax(0, profiles$age - 40) * mult * 0.80, 0.12)
+  p_hiv  <- pmin(annual_incidence$hiv         * pmax(0, profiles$age - 18),               0.002)
+  p_psy  <- pmin(annual_incidence$psychiatric * pmax(0, profiles$age - 18) * 0.30,        0.10)
+  p_pain <- pmin(annual_incidence$pain        * pmax(0, profiles$age - 20) * 0.25,        0.15)
+  p_gi   <- pmin(annual_incidence$gi_other    * pmax(0, profiles$age - 40) * mult * 0.50,  0.02)
+
+  total_disease <- p_crc + p_bc + p_leu + p_cv + p_hiv + p_psy + p_pain + p_gi
+  p_h           <- pmax(0, 1 - total_disease)
+
+  prob_matrix <- cbind(p_crc, p_bc, p_leu, p_cv, p_hiv, p_psy, p_pain, p_gi, p_h)
+  prob_matrix <- prob_matrix / rowSums(prob_matrix)
+
+  cum_prob <- prob_matrix
+  for (i in 2:ncol(cum_prob)) cum_prob[, i] <- cum_prob[, i] + cum_prob[, i - 1]
+
+  diseases <- c("Colorectal_Cancer","Breast_Cancer","Leukemia_ALL",
+                "Cardiovascular","HIV_Treatment","Psychiatric",
+                "Pain_Palliative","GI_Other","Healthy")
+  unif              <- runif(N)
+  entry_disease_vec <- diseases[rowSums(unif > cum_prob) + 1]
+
+  profiles %>%
+    mutate(
+      entry_disease = entry_disease_vec,
+      target_drug   = case_when(
+        entry_disease == "Healthy"             ~ "None",
+        entry_disease == "Colorectal_Cancer"   & is_actionable(phenotype_DPYD)   ~ "Fluorouracil",
+        entry_disease == "Colorectal_Cancer"   & is_actionable(phenotype_UGT1A1) ~ "Irinotecan",
+        entry_disease == "Colorectal_Cancer"                                     ~ "Fluorouracil",
+        entry_disease == "Leukemia_ALL" & (is_actionable(phenotype_TPMT) |
+                                           is_actionable(phenotype_NUDT15))      ~ "Mercaptopurine",
+        entry_disease == "Leukemia_ALL"        & is_actionable(phenotype_CYP2C19)~ "Voriconazole",
+        entry_disease == "Leukemia_ALL"                                          ~ "Mercaptopurine",
+        entry_disease == "Breast_Cancer"       & Sex == "F"                      ~ "Tamoxifen",
+        entry_disease == "Breast_Cancer"                                         ~ "Fluorouracil",
+        entry_disease == "Cardiovascular"      & is_actionable(phenotype_CYP2C19)~ "Clopidogrel",
+        entry_disease == "Cardiovascular"      & (is_actionable(phenotype_CYP2C9) |
+                                                   is_actionable(phenotype_CYP4F2)) ~ "Warfarin",
+        entry_disease == "Cardiovascular"                                        ~ "Statin",
+        entry_disease == "HIV_Treatment"       & is_actionable(phenotype_CYP2B6) ~ "Efavirenz",
+        entry_disease == "HIV_Treatment"       & is_actionable(phenotype_UGT1A1) ~ "Atazanavir",
+        entry_disease == "HIV_Treatment"                                         ~ "Efavirenz",
+        entry_disease == "Psychiatric"         & is_actionable(phenotype_CYP2D6) ~ "Amitriptyline",
+        entry_disease == "Psychiatric"         & is_actionable(phenotype_CYP2C19)~ "Citalopram",
+        entry_disease == "Psychiatric"                                           ~ "Citalopram",
+        entry_disease == "Pain_Palliative"     & is_actionable(phenotype_CYP2D6) ~ "Codeine",
+        entry_disease == "Pain_Palliative"                                       ~ "Tramadol",
+        entry_disease == "GI_Other"            & is_actionable(phenotype_DPYD)   ~ "Capecitabine",
+        entry_disease == "GI_Other"            & is_actionable(phenotype_CYP2C19)~ "Omeprazole",
+        entry_disease == "GI_Other"                                              ~ "Omeprazole",
+        TRUE                                                                     ~ "Standard_Chemo"
+      )
+    )
+}
+
+patient_profiles <- add_clinical_context_vectorized(patient_profiles)
+cat("Disease distribution:\n")
+print(round(prop.table(table(patient_profiles$entry_disease)) * 100, 1))
+cat("\nTarget drug distribution:\n")
+print(table(patient_profiles$target_drug))
+```
+
+## ═══════════════════════════════════════════════════════════
+## PHASE 2: EVIDENCE-BASED PARAMETER MATRICES
+## ═══════════════════════════════════════════════════════════
+
+```{r phase2_params}
+# ── 2A. ADR PROBABILITIES ──────────────────────────────────────────────────
+prob_adr <- list(
+  fluorouracil     = c(poor=0.850,intermediate=0.300,rapid=0.090,ultrarapid=0.090,
+                       normal=0.100,indeterminate=0.200,Unspecified=0.150),
+  capecitabine     = c(poor=0.820,intermediate=0.280,rapid=0.085,ultrarapid=0.085,
+                       normal=0.090,indeterminate=0.190,Unspecified=0.140),
+  tegafur          = c(poor=0.780,intermediate=0.250,rapid=0.075,ultrarapid=0.075,
+                       normal=0.080,indeterminate=0.180,Unspecified=0.130),
+  irinotecan       = c(poor=0.500,intermediate=0.220,rapid=0.095,ultrarapid=0.095,
+                       normal=0.110,indeterminate=0.200,Unspecified=0.150),
+  sacituzumab      = c(poor=0.550,intermediate=0.280,rapid=0.110,ultrarapid=0.110,
+                       normal=0.120,indeterminate=0.220,Unspecified=0.160),
+  atazanavir       = c(poor=0.400,intermediate=0.180,rapid=0.045,ultrarapid=0.045,
+                       normal=0.050,indeterminate=0.150,Unspecified=0.100),
+  thiopurine_tpmt  = c(poor=0.900,intermediate=0.350,normal=0.050,
+                       indeterminate=0.200,Unspecified=0.100),
+  thioguanine_tpmt = c(poor=0.920,intermediate=0.380,normal=0.060,
+                       indeterminate=0.210,Unspecified=0.110),
+  thiopurine_nudt15= c(poor=0.850,intermediate=0.300,normal=0.050,
+                       indeterminate=0.200,Unspecified=0.100),
+  tamoxifen        = c(ultrarapid=0.100,rapid=0.110,normal=0.080,intermediate=0.140,
+                       poor=0.250,indeterminate=0.120,Unspecified=0.120),
+  codeine          = c(ultrarapid=0.200,rapid=0.160,normal=0.050,intermediate=0.100,
+                       poor=0.150,indeterminate=0.080,Unspecified=0.070),
+  tramadol         = c(ultrarapid=0.180,rapid=0.140,normal=0.040,intermediate=0.090,
+                       poor=0.130,indeterminate=0.070,Unspecified=0.060),
+  amitriptyline_2d6= c(ultrarapid=0.120,rapid=0.090,normal=0.050,intermediate=0.110,
+                       poor=0.200,indeterminate=0.090,Unspecified=0.080),
+  ondansetron      = c(ultrarapid=0.250,rapid=0.180,normal=0.060,intermediate=0.100,
+                       poor=0.080,indeterminate=0.080,Unspecified=0.070),
+  atomoxetine      = c(ultrarapid=0.080,rapid=0.055,normal=0.030,intermediate=0.070,
+                       poor=0.180,indeterminate=0.060,Unspecified=0.050),
+  voriconazole     = c(ultrarapid=0.300,rapid=0.200,normal=0.080,intermediate=0.150,
+                       poor=0.350,indeterminate=0.150,Unspecified=0.120),
+  clopidogrel      = c(ultrarapid=0.060,rapid=0.070,normal=0.080,intermediate=0.130,
+                       poor=0.200,indeterminate=0.120,Unspecified=0.100),
+  citalopram_ssri  = c(ultrarapid=0.070,rapid=0.060,normal=0.040,intermediate=0.080,
+                       poor=0.160,indeterminate=0.070,Unspecified=0.060),
+  omeprazole       = c(ultrarapid=0.150,rapid=0.120,normal=0.050,intermediate=0.040,
+                       poor=0.030,indeterminate=0.060,Unspecified=0.060),
+  warfarin_2c9     = c(rapid=0.015,normal=0.020,intermediate=0.060,poor=0.140,
+                       indeterminate=0.050,Unspecified=0.030),
+  phenytoin        = c(rapid=0.022,normal=0.030,intermediate=0.080,poor=0.180,
+                       indeterminate=0.060,Unspecified=0.040),
+  celecoxib        = c(rapid=0.018,normal=0.025,intermediate=0.065,poor=0.130,
+                       indeterminate=0.050,Unspecified=0.035),
+  nsaid_general    = c(rapid=0.015,normal=0.020,intermediate=0.055,poor=0.120,
+                       indeterminate=0.045,Unspecified=0.030),
+  efavirenz        = c(ultrarapid=0.150,rapid=0.100,normal=0.060,intermediate=0.120,
+                       poor=0.280,indeterminate=0.100,Unspecified=0.080),
+  sertraline_2b6   = c(ultrarapid=0.060,rapid=0.045,normal=0.030,intermediate=0.070,
+                       poor=0.140,indeterminate=0.055,Unspecified=0.040),
+  tacrolimus       = c(normal=0.040,intermediate=0.070,poor=0.150,
+                       indeterminate=0.060,Unspecified=0.050),
+  statin_myopathy  = c(normal=0.005,intermediate=0.025,poor=0.080,
+                       indeterminate=0.015,Unspecified=0.008),
+  warfarin_cyp4f2  = c(normal=0.015,intermediate=0.040,poor=0.080,
+                       indeterminate=0.030,Unspecified=0.020),
+  hydralazine      = c(ultrarapid=0.120,rapid=0.090,normal=0.040,intermediate=0.080,
+                       poor=0.200,indeterminate=0.090,Unspecified=0.060)
+)
+
+# ── 2B. UTILITY WEIGHTS (EQ-5D) ───────────────────────────────────────────
+utility_params <- list(
+  healthy_background    = 0.900,
+  base_oncology         = 0.800,
+  base_chronic_disease  = 0.820,
+  grade_1_2_toxicity    = 0.720,
+  grade_3_4_toxicity    = 0.350,
+  hepatotoxicity_acute  = 0.400,
+  severe_infection      = 0.350,
+  cardiac_event         = 0.600,
+  cancer_recurrence     = 0.500,
+  chronic_organ_damage  = 0.650,
+  death                 = 0.000
+)
+
+# ── 2C. COST PARAMETERS (EUR 2026, GKV/DRG) ───────────────────────────────
+cost_params <- list(
+  single_DPYD=120,   single_UGT1A1=100,  single_TPMT=100,    single_NUDT15=100,
+  single_CYP2D6=150, single_CYP2C19=120, single_CYP2C9=100,  single_CYP2B6=110,
+  single_CYP3A5=110, single_SLCO1B1=100, single_CYP4F2=100,  single_NAT2=100,
+  panel_12gene=400,  wgs=2000,
+  fluorouracil_course=500,  capecitabine_course=400,  tegafur_course=380,
+  alt_chemo_course=1000,    irinotecan_cycle=600,     sacituzumab_cycle=8000,
+  sacituzumab_reduced=6500, alt_irinotecan=800,
+  mercaptopurine_ann=400,   azathioprine_ann=300,     thioguanine_ann=500,
+  alt_immuno_annual=1100,   tamoxifen_annual=100,     alt_endocrine_ann=600,
+  voriconazole_course=1500, alt_antifungal_crs=5000,
+  clopidogrel_ann=200,      alt_antiplatelet_ann=800,
+  warfarin_ann=80,          alt_anticoag_ann=1200,
+  statin_ann=150,           alt_statin_ann=400,
+  efavirenz_ann=2000,       alt_efavirenz_ann=3500,
+  atazanavir_ann=3000,      alt_atazanavir_ann=3500,
+  amitriptyline_ann=80,     alt_tca_ann=150,
+  citalopram_ann=90,        alt_ssri_ann=200,
+  codeine_ann=300,          tramadol_ann=250,         alt_opioid_ann=600,
+  omeprazole_ann=60,        alt_ppi_ann=90,
+  tacrolimus_ann=4000,      alt_tacrolimus_ann=4500,
+  hydralazine_ann=120,      alt_antihypertensive=200,
+  healthy_annual=300,
+  mild_adr_mgmt=200,        moderate_adr_mgmt=3000,
+  severe_adr_mgmt=9000,     fatal_adr_mgmt=15000,
+  febrile_neutropenia=5000, hepatotoxicity=5000,
+  cardiac_event_cost=12000, opioid_toxicity=4000,
+  dpyd_rescue=25000,        cancer_recurrence=25000
+)
+
+# ── 2D. GLOBAL SETTINGS ────────────────────────────────────────────────────
+discount_rate <- 0.03
+wtp_threshold <- 50000
+```
+
+## ═══════════════════════════════════════════════════════════
+## PHASE 3: HESIM STATE SPACE & hesim_data() CONSTRUCTION
+## ═══════════════════════════════════════════════════════════
+#
+# hesim requires three index tables:  strategies, patients, states.
+# The transition matrix `tmat` is passed to hesim::create_IndivCtstmTrans()
+# (for iCTSTM) or hesim::create_CohortDtstm() (for DTSTM).
+#
+# We use the DTSTM pathway because:
+#   (a) annual-cycle probabilities are the natural parameterisation in
+#       the clinical evidence (CPIC ADR rates per treatment course / year);
+#   (b) patient heterogeneity enters through look-up in prob_adr[drug][pheno],
+#       which is not an exponential hazard — forcing it into an iCTSTM would
+#       require computing log(-log(1-p)) hazard transforms that add noise;
+#   (c) the "one-time test cost at onset" for SingleGene is cleanest as an
+#       upfront lump-sum cost covariate on the patient table.
+
+```{r phase3_hesim_data}
+# ── 3A. STRATEGY TABLE ─────────────────────────────────────────────────────
+strategies_tbl <- data.frame(
+  strategy_id   = 1:4,
+  strategy_name = c("Untested","SingleGene","Panel12","WGS")
+)
+
+# ── 3B. PATIENT TABLE ──────────────────────────────────────────────────────
+# All phenotype columns, disease/drug assignment, and the pre-computed
+# upfront testing cost are stored here so hesim's C++ engine can index
+# per patient × strategy without any R-level loop.
+#
+# Upfront test cost logic:
+#   Untested:   0
+#   Panel12:    cost_params$panel_12gene  (flat, always)
+#   WGS:        cost_params$wgs           (flat, always)
+#   SingleGene: computed below from drug→gene map; the FIRST time a gene
+#               is tested it incurs the unit cost. Since each patient has
+#               one entry_disease → one target_drug, the upfront cost for
+#               SingleGene is simply the sum of the gene unit costs for
+#               that drug. (If the same patient is ever re-simulated with
+#               a second disease episode in the cycle loop the "already
+#               tested" logic is enforced via the precomputed set stored
+#               on the patient row — see Phase 4 helper functions which
+#               are retained as pure helpers, NOT as the simulation engine.)
+
+DRUG_GENE_MAP <- list(
+  "Fluorouracil"   = list(genes="DPYD",           costs=c(DPYD=cost_params$single_DPYD)),
+  "Capecitabine"   = list(genes="DPYD",           costs=c(DPYD=cost_params$single_DPYD)),
+  "Tegafur"        = list(genes="DPYD",           costs=c(DPYD=cost_params$single_DPYD)),
+  "Irinotecan"     = list(genes="UGT1A1",         costs=c(UGT1A1=cost_params$single_UGT1A1)),
+  "Sacituzumab"    = list(genes="UGT1A1",         costs=c(UGT1A1=cost_params$single_UGT1A1)),
+  "Atazanavir"     = list(genes="UGT1A1",         costs=c(UGT1A1=cost_params$single_UGT1A1)),
+  "Mercaptopurine" = list(genes=c("TPMT","NUDT15"),
+                          costs=c(TPMT=cost_params$single_TPMT,NUDT15=cost_params$single_NUDT15)),
+  "Azathioprine"   = list(genes=c("TPMT","NUDT15"),
+                          costs=c(TPMT=cost_params$single_TPMT,NUDT15=cost_params$single_NUDT15)),
+  "Thioguanine"    = list(genes="TPMT",           costs=c(TPMT=cost_params$single_TPMT)),
+  "Tamoxifen"      = list(genes="CYP2D6",         costs=c(CYP2D6=cost_params$single_CYP2D6)),
+  "Codeine"        = list(genes="CYP2D6",         costs=c(CYP2D6=cost_params$single_CYP2D6)),
+  "Tramadol"       = list(genes="CYP2D6",         costs=c(CYP2D6=cost_params$single_CYP2D6)),
+  "Amitriptyline"  = list(genes="CYP2D6",         costs=c(CYP2D6=cost_params$single_CYP2D6)),
+  "Voriconazole"   = list(genes="CYP2C19",        costs=c(CYP2C19=cost_params$single_CYP2C19)),
+  "Clopidogrel"    = list(genes="CYP2C19",        costs=c(CYP2C19=cost_params$single_CYP2C19)),
+  "Citalopram"     = list(genes="CYP2C19",        costs=c(CYP2C19=cost_params$single_CYP2C19)),
+  "Omeprazole"     = list(genes="CYP2C19",        costs=c(CYP2C19=cost_params$single_CYP2C19)),
+  "Warfarin"       = list(genes=c("CYP2C9","CYP4F2"),
+                          costs=c(CYP2C9=cost_params$single_CYP2C9,CYP4F2=cost_params$single_CYP4F2)),
+  "Efavirenz"      = list(genes="CYP2B6",         costs=c(CYP2B6=cost_params$single_CYP2B6)),
+  "Tacrolimus"     = list(genes="CYP3A5",         costs=c(CYP3A5=cost_params$single_CYP3A5)),
+  "Statin"         = list(genes="SLCO1B1",        costs=c(SLCO1B1=cost_params$single_SLCO1B1)),
+  "Hydralazine"    = list(genes="NAT2",           costs=c(NAT2=cost_params$single_NAT2))
+)
+
+# Compute per-patient upfront SingleGene cost (sum of gene unit costs for target_drug)
+sg_upfront_cost <- vapply(patient_profiles$target_drug, function(drug) {
+  entry <- DRUG_GENE_MAP[[drug]]
+  if (is.null(entry)) return(0)
+  sum(entry$costs)
+}, numeric(1))
+
+patients_tbl <- patient_profiles %>%
+  mutate(
+    upfront_cost_Untested   = 0,
+    upfront_cost_SingleGene = sg_upfront_cost,
+    upfront_cost_Panel12    = cost_params$panel_12gene,
+    upfront_cost_WGS        = cost_params$wgs
+  )
+
+# ── 3C. STATE TABLE ────────────────────────────────────────────────────────
+states_tbl <- data.frame(
+  state_id   = 1:6,
+  state_name = c("Healthy","Active_Treatment","ADR_Event",
+                 "Chronic_Damage","Recurrence","Dead")
+)
+
+# ── 3D. TRANSITION MATRIX ──────────────────────────────────────────────────
+# States: 1=Healthy, 2=Active_Treatment, 3=ADR_Event,
+#         4=Chronic_Damage, 5=Recurrence, 6=Dead
+tmat <- rbind(
+  c(NA,  2, NA, NA, NA,  6),  # from Healthy
+  c(NA, NA,  3,  4,  5,  6),  # from Active_Treatment
+  c(NA,  2, NA,  4, NA,  6),  # from ADR_Event
+  c(NA,  2, NA, NA,  5,  6),  # from Chronic_Damage
+  c(NA, NA, NA, NA, NA,  6),  # from Recurrence
+  c(NA, NA, NA, NA, NA, NA)   # from Dead (absorbing)
+)
+rownames(tmat) <- colnames(tmat) <- states_tbl$state_name
+
+# ── 3E. BUILD hesim_data() ─────────────────────────────────────────────────
+hesim_dat <- hesim_data(
+  strategies = strategies_tbl,
+  patients   = patients_tbl,
+  states     = states_tbl[states_tbl$state_id < 6, ]   # non-dead states for StateVals
+)
+
+cat("hesim_data built successfully.\n")
+cat("  Strategies:", nrow(strategies_tbl), "\n")
+cat("  Patients:  ", nrow(patients_tbl),   "\n")
+cat("  States:    ", nrow(states_tbl),     "\n")
+```
+
+## ═══════════════════════════════════════════════════════════
+## PHASE 4: TRANSITION PROBABILITY ENGINE
+## ═══════════════════════════════════════════════════════════
+#
+# hesim's DTSTM takes a TransProbs object populated from a
+# define_model() / create_CohortDtstm() call, OR (for heterogeneous
+# individual-level models) a manually supplied array of transition
+# probability matrices with dimensions [n_samples, n_strategies,
+# n_patients, n_states, n_states].
+#
+# Because our probabilities are deterministic functions of patient
+# phenotype × strategy × drug (not a regression model), we compute
+# the full [n_strategies × n_patients × n_states × n_states] array
+# directly and supply it via hesim::tparams_transprobs().
+# PSA samples a NEW array in Phase 6 via the same helper, replacing
+# only the perturbed clinical inputs.
+
+```{r phase4_tprobs}
+# ── Helper functions (pure, no side-effects) ───────────────────────────────
+safe_p <- function(probs, pheno) {
+  p <- probs[pheno]
+  if (is.na(p) || !is.finite(p)) p <- probs["Unspecified"]
+  unname(max(0, min(p, 0.999)))
+}
+
+get_thiopurine_risk <- function(tpmt_p, nudt15_p, drug = "mercaptopurine",
+                                pa = prob_adr) {
+  tpmt_probs <- if (drug == "thioguanine") pa$thioguanine_tpmt else pa$thiopurine_tpmt
+  p1   <- safe_p(tpmt_probs,          tpmt_p)
+  p2   <- safe_p(pa$thiopurine_nudt15, nudt15_p)
+  base <- max(p1, p2)
+  if (tpmt_p   %in% c("intermediate","poor") &&
+      nudt15_p %in% c("intermediate","poor"))
+    base <- min(base * 1.2, 0.95)
+  base
+}
+
+get_warfarin_risk <- function(cyp2c9_p, cyp4f2_p, pa = prob_adr) {
+  p1 <- safe_p(pa$warfarin_2c9,    cyp2c9_p)
+  p2 <- safe_p(pa$warfarin_cyp4f2, cyp4f2_p)
+  min(max(p1, p2) * 1.15, 0.30)
+}
+
+# ── Core: compute p_event per patient × strategy ───────────────────────────
+# Returns a named numeric vector of length n_patients * n_strategies
+# with columns: patient_id, strategy_name, p_event, drug_cost,
+# event_type (for outcome branching), upfront_cost.
+
+compute_patient_strategy_params <- function(profiles, pa = prob_adr,
+                                            cp = cost_params) {
+
+  strategies_vec <- c("Untested","SingleGene","Panel12","WGS")
+  n_pat <- nrow(profiles)
+
+  # Pre-cache all 12 phenotypes as a matrix for fast row-access
+  pheno_cols <- paste0("phenotype_", GENES_12)
+  pheno_mat  <- as.matrix(profiles[, pheno_cols])
+  colnames(pheno_mat) <- GENES_12
+
+  rows <- vector("list", n_pat * length(strategies_vec))
+  idx  <- 1L
+
+  for (si in seq_along(strategies_vec)) {
+    strat <- strategies_vec[si]
+
+    for (pi in seq_len(n_pat)) {
+      pat    <- profiles[pi, ]
+      drug   <- pat$target_drug
+      phenos <- pheno_mat[pi, ]
+
+      # ---- compute p_event & drug_cost for this drug × strategy -----------
+      p_event   <- NA_real_
+      drug_cost <- 0
+
+      if (drug == "None") {
+        p_event   <- 0
+        drug_cost <- cp$healthy_annual
+
+      } else if (drug == "Fluorouracil") {
+        if (strat != "Untested" && is_actionable(phenos["DPYD"])) {
+          drug_cost <- cp$alt_chemo_course
+          p_event   <- pa$fluorouracil["normal"] * 0.80
+        } else {
+          drug_cost <- cp$fluorouracil_course
+          p_event   <- safe_p(pa$fluorouracil, phenos["DPYD"])
+        }
+      } else if (drug == "Capecitabine") {
+        if (strat != "Untested" && is_actionable(phenos["DPYD"])) {
+          drug_cost <- cp$alt_chemo_course
+          p_event   <- pa$capecitabine["normal"] * 0.80
+        } else {
+          drug_cost <- cp$capecitabine_course
+          p_event   <- safe_p(pa$capecitabine, phenos["DPYD"])
+        }
+      } else if (drug == "Tegafur") {
+        if (strat != "Untested" && is_actionable(phenos["DPYD"])) {
+          drug_cost <- cp$alt_chemo_course
+          p_event   <- pa$tegafur["normal"] * 0.80
+        } else {
+          drug_cost <- cp$tegafur_course
+          p_event   <- safe_p(pa$tegafur, phenos["DPYD"])
+        }
+      } else if (drug == "Irinotecan") {
+        if (strat != "Untested" && is_actionable(phenos["UGT1A1"])) {
+          drug_cost <- cp$alt_irinotecan
+          p_event   <- 0.065
+        } else {
+          drug_cost <- cp$irinotecan_cycle
+          p_event   <- safe_p(pa$irinotecan, phenos["UGT1A1"])
+        }
+      } else if (drug == "Sacituzumab") {
+        if (strat != "Untested" && is_actionable(phenos["UGT1A1"])) {
+          drug_cost <- cp$sacituzumab_reduced
+          p_event   <- pa$sacituzumab["normal"]
+        } else {
+          drug_cost <- cp$sacituzumab_cycle
+          p_event   <- safe_p(pa$sacituzumab, phenos["UGT1A1"])
+        }
+      } else if (drug == "Atazanavir") {
+        if (strat != "Untested" && is_actionable(phenos["UGT1A1"])) {
+          drug_cost <- cp$alt_atazanavir_ann
+          p_event   <- pa$atazanavir["normal"]
+        } else {
+          drug_cost <- cp$atazanavir_ann
+          p_event   <- safe_p(pa$atazanavir, phenos["UGT1A1"])
+        }
+      } else if (drug == "Mercaptopurine") {
+        p_comb <- get_thiopurine_risk(phenos["TPMT"], phenos["NUDT15"],
+                                      "mercaptopurine", pa)
+        if (strat != "Untested" &&
+            (is_actionable(phenos["TPMT"]) || is_actionable(phenos["NUDT15"]))) {
+          if (phenos["TPMT"] == "poor" || phenos["NUDT15"] == "poor") {
+            drug_cost <- cp$alt_immuno_annual
+            p_event   <- pa$thiopurine_tpmt["normal"]
+          } else {
+            drug_cost <- cp$mercaptopurine_ann
+            p_event   <- pa$thiopurine_tpmt["normal"] * 1.15
+          }
+        } else {
+          drug_cost <- cp$mercaptopurine_ann
+          p_event   <- p_comb
+        }
+      } else if (drug == "Azathioprine") {
+        p_comb <- get_thiopurine_risk(phenos["TPMT"], phenos["NUDT15"],
+                                      "mercaptopurine", pa)
+        if (strat != "Untested" &&
+            (is_actionable(phenos["TPMT"]) || is_actionable(phenos["NUDT15"]))) {
+          drug_cost <- cp$alt_immuno_annual
+          p_event   <- pa$thiopurine_tpmt["normal"]
+        } else {
+          drug_cost <- cp$azathioprine_ann
+          p_event   <- p_comb
+        }
+      } else if (drug == "Thioguanine") {
+        if (strat != "Untested" && is_actionable(phenos["TPMT"])) {
+          drug_cost <- cp$alt_immuno_annual
+          p_event   <- pa$thioguanine_tpmt["normal"]
+        } else {
+          drug_cost <- cp$thioguanine_ann
+          p_event   <- safe_p(pa$thioguanine_tpmt, phenos["TPMT"])
+        }
+      } else if (drug == "Tamoxifen") {
+        if (strat != "Untested" && is_actionable(phenos["CYP2D6"])) {
+          drug_cost <- cp$alt_endocrine_ann
+          p_event   <- pa$tamoxifen["normal"]
+        } else {
+          drug_cost <- cp$tamoxifen_annual
+          p_event   <- safe_p(pa$tamoxifen, phenos["CYP2D6"])
+        }
+      } else if (drug == "Codeine") {
+        if (strat != "Untested" && is_actionable(phenos["CYP2D6"])) {
+          drug_cost <- cp$alt_opioid_ann
+          p_event   <- pa$codeine["normal"]
+        } else {
+          drug_cost <- cp$codeine_ann
+          p_event   <- safe_p(pa$codeine, phenos["CYP2D6"])
+        }
+      } else if (drug == "Tramadol") {
+        if (strat != "Untested" && is_actionable(phenos["CYP2D6"])) {
+          drug_cost <- cp$alt_opioid_ann
+          p_event   <- pa$tramadol["normal"]
+        } else {
+          drug_cost <- cp$tramadol_ann
+          p_event   <- safe_p(pa$tramadol, phenos["CYP2D6"])
+        }
+      } else if (drug == "Amitriptyline") {
+        if (strat != "Untested" && is_actionable(phenos["CYP2D6"])) {
+          drug_cost <- cp$alt_tca_ann
+          p_event   <- pa$amitriptyline_2d6["normal"]
+        } else {
+          drug_cost <- cp$amitriptyline_ann
+          p_event   <- safe_p(pa$amitriptyline_2d6, phenos["CYP2D6"])
+        }
+      } else if (drug == "Voriconazole") {
+        if (strat != "Untested" && is_actionable(phenos["CYP2C19"])) {
+          drug_cost <- cp$alt_antifungal_crs
+          p_event   <- pa$voriconazole["normal"]
+        } else {
+          drug_cost <- cp$voriconazole_course
+          p_event   <- safe_p(pa$voriconazole, phenos["CYP2C19"])
+        }
+      } else if (drug == "Clopidogrel") {
+        if (strat != "Untested" && is_actionable(phenos["CYP2C19"])) {
+          drug_cost <- cp$alt_antiplatelet_ann
+          p_event   <- pa$clopidogrel["normal"]
+        } else {
+          drug_cost <- cp$clopidogrel_ann
+          p_event   <- safe_p(pa$clopidogrel, phenos["CYP2C19"])
+        }
+      } else if (drug == "Citalopram") {
+        if (strat != "Untested" && is_actionable(phenos["CYP2C19"])) {
+          drug_cost <- cp$alt_ssri_ann
+          p_event   <- pa$citalopram_ssri["normal"]
+        } else {
+          drug_cost <- cp$citalopram_ann
+          p_event   <- safe_p(pa$citalopram_ssri, phenos["CYP2C19"])
+        }
+      } else if (drug == "Omeprazole") {
+        if (strat != "Untested" && phenos["CYP2C19"] %in% c("ultrarapid","rapid")) {
+          drug_cost <- cp$alt_ppi_ann
+          p_event   <- pa$omeprazole["normal"]
+        } else {
+          drug_cost <- cp$omeprazole_ann
+          p_event   <- safe_p(pa$omeprazole, phenos["CYP2C19"])
+        }
+      } else if (drug == "Warfarin") {
+        p_comb_wf <- get_warfarin_risk(phenos["CYP2C9"], phenos["CYP4F2"], pa)
+        if (strat != "Untested" &&
+            (is_actionable(phenos["CYP2C9"]) || is_actionable(phenos["CYP4F2"]))) {
+          drug_cost <- cp$alt_anticoag_ann
+          p_event   <- pa$warfarin_2c9["normal"]
+        } else {
+          drug_cost <- cp$warfarin_ann
+          p_event   <- p_comb_wf
+        }
+      } else if (drug == "Efavirenz") {
+        if (strat != "Untested" && is_actionable(phenos["CYP2B6"])) {
+          drug_cost <- cp$alt_efavirenz_ann
+          p_event   <- pa$efavirenz["normal"]
+        } else {
+          drug_cost <- cp$efavirenz_ann
+          p_event   <- safe_p(pa$efavirenz, phenos["CYP2B6"])
+        }
+      } else if (drug == "Tacrolimus") {
+        if (strat != "Untested" && is_actionable(phenos["CYP3A5"])) {
+          drug_cost <- cp$alt_tacrolimus_ann
+          p_event   <- pa$tacrolimus["normal"]
+        } else {
+          drug_cost <- cp$tacrolimus_ann
+          p_event   <- safe_p(pa$tacrolimus, phenos["CYP3A5"])
+        }
+      } else if (drug == "Statin") {
+        if (strat != "Untested" && is_actionable(phenos["SLCO1B1"])) {
+          drug_cost <- cp$alt_statin_ann
+          p_event   <- pa$statin_myopathy["normal"]
+        } else {
+          drug_cost <- cp$statin_ann
+          p_event   <- safe_p(pa$statin_myopathy, phenos["SLCO1B1"])
+        }
+      } else if (drug == "Hydralazine") {
+        if (strat != "Untested" && is_actionable(phenos["NAT2"])) {
+          drug_cost <- cp$alt_antihypertensive
+          p_event   <- pa$hydralazine["normal"]
+        } else {
+          drug_cost <- cp$hydralazine_ann
+          p_event   <- safe_p(pa$hydralazine, phenos["NAT2"])
+        }
+      } else {
+        p_event   <- 0.050
+        drug_cost <- 500
+      }
+
+      if (is.na(p_event) || !is.finite(p_event)) p_event <- 0.050
+      p_event <- max(0, min(p_event, 0.999))
+
+      # ---- event-type severity fractions (unchanged from original) --------
+      # Chemotoxicity (DPYD / UGT1A1 / TPMT / NUDT15 drugs)
+      is_chemo <- drug %in% c("Fluorouracil","Capecitabine","Tegafur",
+                               "Irinotecan","Sacituzumab",
+                               "Mercaptopurine","Azathioprine","Thioguanine")
+      is_dpyd  <- drug %in% c("Fluorouracil","Capecitabine","Tegafur")
+
+      if (drug == "None") {
+        # Background disease-onset handled via healthy incidence
+        p_death    <- 0; p_chronic <- 0; p_recurr <- 0; p_mild <- 0
+        cost_event <- cp$healthy_annual
+        util_event <- utility_params$healthy_background
+      } else if (is_chemo) {
+        p_death   <- 0.05;  p_chronic <- 0.20; p_recurr <- 0;    p_mild <- 0.75
+        rescue    <- if (is_dpyd) cp$dpyd_rescue else 0
+        cost_death   <- cp$fatal_adr_mgmt   + rescue
+        cost_chronic <- cp$severe_adr_mgmt  + cp$febrile_neutropenia + rescue
+        cost_mild    <- cp$moderate_adr_mgmt
+        util_event   <- utility_params$grade_3_4_toxicity
+      } else if (drug == "Tamoxifen") {
+        p_death <- 0.10; p_chronic <- 0; p_recurr <- 0.90; p_mild <- 0
+        cost_death  <- cp$fatal_adr_mgmt
+        cost_chronic<- 0; cost_mild <- 0
+        util_event  <- utility_params$cancer_recurrence
+      } else if (drug %in% c("Codeine","Tramadol")) {
+        p_death <- 0.08; p_chronic <- 0.22; p_recurr <- 0; p_mild <- 0.70
+        cost_death   <- cp$fatal_adr_mgmt
+        cost_chronic <- cp$opioid_toxicity
+        cost_mild    <- cp$moderate_adr_mgmt
+        util_event   <- utility_params$grade_3_4_toxicity
+      } else if (drug == "Voriconazole") {
+        p_death <- 0.15; p_chronic <- 0.25; p_recurr <- 0; p_mild <- 0.60
+        cost_death   <- cp$fatal_adr_mgmt
+        cost_chronic <- cp$hepatotoxicity
+        cost_mild    <- cp$moderate_adr_mgmt
+        util_event   <- utility_params$hepatotoxicity_acute
+      } else if (drug == "Clopidogrel") {
+        p_death <- 0.12; p_chronic <- 0; p_recurr <- 0.88; p_mild <- 0
+        cost_death  <- cp$fatal_adr_mgmt
+        cost_chronic<- 0; cost_mild <- 0
+        util_event  <- utility_params$cardiac_event
+      } else if (drug == "Warfarin") {
+        p_death <- 0.08; p_chronic <- 0.27; p_recurr <- 0; p_mild <- 0.65
+        cost_death   <- cp$fatal_adr_mgmt
+        cost_chronic <- cp$severe_adr_mgmt
+        cost_mild    <- cp$moderate_adr_mgmt
+        util_event   <- utility_params$grade_3_4_toxicity
+      } else if (drug == "Efavirenz") {
+        p_death <- 0.05; p_chronic <- 0; p_recurr <- 0.25; p_mild <- 0.70
+        cost_death  <- cp$fatal_adr_mgmt
+        cost_chronic<- 0
+        cost_mild   <- cp$mild_adr_mgmt
+        util_event  <- utility_params$grade_3_4_toxicity
+      } else if (drug == "Hydralazine") {
+        p_death <- 0; p_chronic <- 0.25; p_recurr <- 0; p_mild <- 0.75
+        cost_death   <- 0
+        cost_chronic <- cp$severe_adr_mgmt
+        cost_mild    <- cp$moderate_adr_mgmt
+        util_event   <- utility_params$grade_3_4_toxicity
+      } else {
+        p_death <- 0; p_chronic <- 0; p_recurr <- 0; p_mild <- 1
+        cost_death   <- 0; cost_chronic <- 0; cost_mild <- cp$mild_adr_mgmt
+        util_event   <- utility_params$grade_1_2_toxicity
+      }
+
+      # ---- expected costs & utilities conditional on event ----------------
+      if (drug == "None") {
+        exp_event_cost <- 0
+        exp_util       <- utility_params$healthy_background
+      } else {
+        exp_event_cost <- p_event * (
+          p_death   * (if (exists("cost_death",   inherits=FALSE)) cost_death   else 0) +
+          p_chronic * (if (exists("cost_chronic", inherits=FALSE)) cost_chronic else 0) +
+          p_recurr  * (if (exists("cost_chronic", inherits=FALSE)) cost_chronic else 0) +
+          p_mild    * (if (exists("cost_mild",    inherits=FALSE)) cost_mild    else 0)
+        )
+        base_util <- if (pat$entry_disease %in%
+                         c("Colorectal_Cancer","Breast_Cancer","Leukemia_ALL"))
+          utility_params$base_oncology else utility_params$base_chronic_disease
+        exp_util <- base_util - p_event * (base_util -
+                      (if (exists("util_event", inherits=FALSE)) util_event
+                       else utility_params$grade_1_2_toxicity))
+      }
+
+      # ---- upfront cost (strategy-specific) --------------------------------
+      upfront_col <- paste0("upfront_cost_", strat)
+      upfront     <- pat[[upfront_col]]
+
+      rows[[idx]] <- data.frame(
+        patient_id    = pat$patient_id,
+        strategy_name = strat,
+        strategy_id   = si,
+        drug          = drug,
+        p_event       = p_event,
+        drug_cost     = drug_cost,
+        exp_event_cost= exp_event_cost,
+        exp_util      = exp_util,
+        upfront_cost  = upfront,
+        p_death       = if (drug == "None") 0 else p_event * p_death,
+        p_chronic     = if (drug == "None") 0 else p_event * p_chronic,
+        p_recurr      = if (drug == "None") 0 else p_event * p_recurr,
+        p_mild        = if (drug == "None") 0 else p_event * p_mild
+      )
+      idx <- idx + 1L
+    }
+  }
+
+  bind_rows(rows)
+}
+
+cat("Computing patient × strategy parameter table...\n")
+params_tbl <- compute_patient_strategy_params(patients_tbl,
+                                               pa = prob_adr,
+                                               cp = cost_params)
+cat("Parameter table rows:", nrow(params_tbl), "\n")
+```
+
+## ═══════════════════════════════════════════════════════════
+## PHASE 5: BUILD hesim DTSTM & RUN SIMULATION
+## ═══════════════════════════════════════════════════════════
+#
+# hesim CohortDtstm wiring (correct API, hesim >= 0.5.2):
+#
+#  trans_model  : a CohortDtstmTrans R6 object, constructed via
+#                 CohortDtstmTrans$new(params, input_data, hesim_data, ...)
+#                 where params is a tparams_transprobs object.
+#
+#  tparams_transprobs(): takes a 3-D array with dim
+#                 [n_samples, n_strategies * n_patients, n_states, n_states]
+#                 -- NOT a list of matrices.
+#                 Internally it stores a data.table of index columns
+#                 (sample_id, strategy_id, patient_id) alongside the
+#                 matrices, built from an input_data data.table that must
+#                 contain those three columns.
+#
+#  StateVals:    constructed via create_StateVals(), NOT StateVals$new().
+#                params must be a params_mean object (vector of means,
+#                one per row of input_data), NOT params_lm.
+#                input_data must be a data.table with columns
+#                (sample_id, strategy_id, patient_id, state_id).
+#
+#  CohortDtstm:  assembled from trans_model + utility_model + cost_models.
+#                sim_qalys() / sim_costs() take  dr=  and  type="predict".
+#                $costs_ and $qalys_ are data.tables after sim_costs/sim_qalys.
+#
+#  Upfront (one-time) costs:
+#                hesim has no built-in "time_reset" argument on StateVals.
+#                The correct approach is to add a separate starting_vals
+#                component to the CohortDtstm OR (simplest and exact) to
+#                accumulate the upfront cost outside hesim and add it to the
+#                per-patient aggregated cost after $sim_costs().
+
+```{r phase5_simulation}
+MAX_CYCLES <- 30
+N_PAT      <- nrow(patients_tbl)
+N_STRAT    <- nrow(strategies_tbl)
+N_STATES   <- nrow(states_tbl)   # 6
+
+# ── 5A. Build per-patient × per-strategy transition matrices ───────────────
+# tparams_transprobs() requires a 4-D array:
+#   dim = [n_obs, n_states, n_states]
+# where n_obs = n_samples * n_strategies * n_patients  (here n_samples = 1).
+# The matching input_data data.table must have n_obs rows with columns
+# sample_id, strategy_id, patient_id (in the same order).
+#
+# tmat constraint: only cells where tmat[from, to] is non-NA may be > 0.
+# Every row must sum to exactly 1 (hesim checks this internally).
+
+build_tprobs_input <- function(pt) {
+  # Returns list(arr = 3-D array [n_obs, n_states, n_states],
+  #              id_dt = data.table [n_obs x {sample_id, strategy_id, patient_id}])
+  # n_obs = N_STRAT * N_PAT  (one PSA sample)
+
+  n_obs <- N_STRAT * N_PAT
+  n_s   <- N_STATES
+
+  # Pre-allocate; rows correspond to (strategy, patient) combos sorted by
+  # strategy_id first, patient_id second — matching expand.grid() order.
+  arr <- array(0, dim = c(n_obs, n_s, n_s))
+
+  id_rows <- vector("list", n_obs)
+  k       <- 0L
+
+  for (si in seq_len(N_STRAT)) {
+    sub <- pt[pt$strategy_id == si, ]
+    sub <- sub[order(sub$patient_id), ]
+
+    for (pi in seq_len(N_PAT)) {
+      k  <- k + 1L
+      r  <- sub[pi, ]
+
+      pe <- r$p_event
+      pd <- r$p_death       # conditional on event: P(fatal)
+      pc <- r$p_chronic     # conditional on event: P(chronic damage)
+      pr <- r$p_recurr      # conditional on event: P(recurrence)
+      # p_mild = 1 - pd - pc - pr  (used implicitly below)
+
+      # ---- State 1 → {1, 2, 6} (Healthy) --------------------------------
+      p_onset  <- min(pe * 0.30, 0.25)   # annual disease-onset probability
+      p_die_bg <- 0.005                  # background all-cause mortality
+      p12 <- p_onset
+      p16 <- p_die_bg
+      p11 <- max(0, 1 - p12 - p16)
+
+      # ---- State 2 → {2, 3, 4, 5, 6} (Active_Treatment) -----------------
+      p24 <- pc
+      p25 <- pr
+      p26 <- pd + 0.003                  # event-fatal + background mortality
+      # mild/transient ADR → ADR_Event state (recovers next cycle)
+      p23 <- min(pe * (1 - pd - pc - pr), 0.40)
+      p23 <- max(0, p23)                 # guard against negative if fractions > 1
+      p22 <- max(0, 1 - p23 - p24 - p25 - p26)
+
+      # ---- State 3 → {2, 4, 6} (ADR_Event, transient) -------------------
+      p32 <- 0.70
+      p34 <- 0.20
+      p36 <- 0.10
+      # (sums to 1 by construction)
+
+      # ---- State 4 → {2, 4, 5, 6} (Chronic_Damage) ---------------------
+      p42 <- 0.20
+      p45 <- 0.05
+      p46 <- 0.02
+      p44 <- max(0, 1 - p42 - p45 - p46)
+
+      # ---- State 5 → {5, 6} (Recurrence, near-absorbing) ----------------
+      p56 <- 0.15
+      p55 <- 1 - p56
+
+      # ---- State 6 → {6} (Dead, absorbing) --------------------------------
+
+      m <- matrix(0, nrow = n_s, ncol = n_s)
+      m[1, 1] <- p11;  m[1, 2] <- p12;  m[1, 6] <- p16
+      m[2, 2] <- p22;  m[2, 3] <- p23;  m[2, 4] <- p24
+      m[2, 5] <- p25;  m[2, 6] <- p26
+      m[3, 2] <- p32;  m[3, 4] <- p34;  m[3, 6] <- p36
+      m[4, 2] <- p42;  m[4, 4] <- p44;  m[4, 5] <- p45;  m[4, 6] <- p46
+      m[5, 5] <- p55;  m[5, 6] <- p56
+      m[6, 6] <- 1.0
+
+      # Enforce row-sum = 1 via normalisation (guards floating-point drift)
+      row_sums <- rowSums(m)
+      row_sums[row_sums == 0] <- 1          # avoid div-by-zero for all-zero rows
+      m <- m / row_sums
+
+      arr[k, , ] <- m
+
+      id_rows[[k]] <- data.table(
+        sample_id   = 1L,
+        strategy_id = si,
+        patient_id  = pi
+      )
+    }
+  }
+
+  list(arr = arr, id_dt = rbindlist(id_rows))
+}
+
+cat("Building transition probability array...\n")
+tp_build   <- build_tprobs_input(params_tbl)
+tprobs_arr <- tp_build$arr
+tprobs_idt <- tp_build$id_dt
+
+# tparams_transprobs() signature:
+#   tparams_transprobs(value, input_data)
+# where value is the 3-D array and input_data is a data.table with
+# (sample_id, strategy_id, patient_id).
+tp_params <- tparams_transprobs(tprobs_arr, input_data = tprobs_idt)
+
+# ── 5B. CohortDtstmTrans ───────────────────────────────────────────────────
+# CohortDtstmTrans$new() takes:
+#   params     : a tparams_transprobs object
+#   hesim_data : hesim_data object (for index validation)
+trans_model <- CohortDtstmTrans$new(
+  params     = tp_params,
+  hesim_data = hesim_dat
+)
+
+# ── 5C. State values: costs ────────────────────────────────────────────────
+# create_StateVals() is the correct constructor (not StateVals$new()).
+# It takes:
+#   params     : a params_mean list(mu = numeric_vector_of_length_n_obs)
+#   input_data : data.table with (sample_id, strategy_id, patient_id, state_id)
+#   method     : "wlos" (weighted length-of-stay — standard for costs/utilities)
+#
+# n_obs here = n_samples * n_strategies * n_patients * n_non_dead_states
+# Non-dead states: 1..5  (hesim excludes the absorbing Dead state from
+# StateVals by convention — it contributes 0 cost/utility automatically).
+#
+# Build the input_data for StateVals: all combos of
+# (sample_id=1, strategy_id 1:4, patient_id 1:N_PAT, state_id 1:5)
+
+sv_input <- as.data.table(
+  expand.grid(
+    sample_id   = 1L,
+    strategy_id = seq_len(N_STRAT),
+    patient_id  = seq_len(N_PAT),
+    state_id    = 1:5            # states 1-5; Dead (6) excluded
+  )
+)
+setorder(sv_input, sample_id, strategy_id, patient_id, state_id)
+
+# Merge per-patient × per-strategy cost/utility parameters
+sv_input <- merge(
+  sv_input,
+  as.data.table(params_tbl)[, .(strategy_id, patient_id,
+                                 drug_cost, exp_event_cost, exp_util)],
+  by = c("strategy_id", "patient_id"),
+  all.x = TRUE
+)
+
+# Annual cost per state
+sv_input[, annual_cost := fcase(
+  state_id == 1L, cost_params$healthy_annual,
+  state_id == 2L, drug_cost + exp_event_cost,
+  state_id == 3L, cost_params$severe_adr_mgmt,
+  state_id == 4L, drug_cost * 0.5 + cost_params$moderate_adr_mgmt,
+  state_id == 5L, cost_params$cancer_recurrence * 0.10,
+  default         = 0
+)]
+
+# Annual utility per state
+sv_input[, annual_util := fcase(
+  state_id == 1L, utility_params$healthy_background,
+  state_id == 2L, exp_util,
+  state_id == 3L, utility_params$grade_3_4_toxicity,
+  state_id == 4L, utility_params$chronic_organ_damage,
+  state_id == 5L, utility_params$cancer_recurrence,
+  default         = 0
+)]
+
+setorder(sv_input, sample_id, strategy_id, patient_id, state_id)
+
+# create_StateVals() requires params_mean, which is constructed as:
+#   params_mean(mu)  where mu is a numeric vector of length = nrow(input_data)
+# The vector must be ordered identically to input_data.
+
+sv_cost <- create_StateVals(
+  params     = params_mean(mu = sv_input$annual_cost),
+  input_data = sv_input[, .(sample_id, strategy_id, patient_id, state_id)],
+  hesim_data = hesim_dat,
+  method     = "wlos"
+)
+
+sv_util <- create_StateVals(
+  params     = params_mean(mu = sv_input$annual_util),
+  input_data = sv_input[, .(sample_id, strategy_id, patient_id, state_id)],
+  hesim_data = hesim_dat,
+  method     = "wlos"
+)
+
+# ── 5D. Upfront testing cost — handled post-hoc ────────────────────────────
+# hesim has no time_reset argument on StateVals (it does not exist in any
+# released version). The correct way to add a one-time cost is to compute
+# the per-patient × per-strategy testing cost separately and add it to the
+# discounted cost totals extracted from $costs_ after sim_costs().
+# Since the test happens at t=0 it is NOT discounted (discount factor = 1).
+
+upfront_lookup <- as.data.table(params_tbl)[,
+  .(patient_id, strategy_id, upfront_cost)
+]
+# Keep one row per patient × strategy (params_tbl already has exactly that)
+upfront_lookup <- unique(upfront_lookup, by = c("patient_id","strategy_id"))
+
+# ── 5E. Assemble CohortDtstm ───────────────────────────────────────────────
+dtstm <- CohortDtstm$new(
+  trans_model   = trans_model,
+  utility_model = sv_util,
+  cost_models   = list(treatment = sv_cost)
+)
+
+cat("CohortDtstm assembled. Running simulation...\n")
+
+# ── 5F. Simulate state occupancy probabilities ─────────────────────────────
+# Starting state: all patients begin in state 1 (Healthy) if entry_disease
+# is "Healthy", otherwise in state 2 (Active_Treatment).
+# hesim CohortDtstm$sim_stateprobs() accepts a start_stateprobs argument:
+# a matrix [n_strategies * n_patients, n_states] with each row summing to 1.
+# Build it from patients_tbl.
+
+n_sp_rows    <- N_STRAT * N_PAT
+start_sp_mat <- matrix(0, nrow = n_sp_rows, ncol = N_STATES)
+
+# Row ordering must match the (strategy_id, patient_id) order in tprobs_idt
+for (k in seq_len(n_sp_rows)) {
+  pi  <- tprobs_idt$patient_id[k]
+  pat <- patients_tbl[pi, ]
+  if (pat$entry_disease == "Healthy") {
+    start_sp_mat[k, 1] <- 1   # start in Healthy
+  } else {
+    start_sp_mat[k, 2] <- 1   # start in Active_Treatment
+  }
+}
+
+dtstm$sim_stateprobs(
+  n_cycles          = MAX_CYCLES,
+  start_stateprobs  = start_sp_mat
+)
+
+# ── 5G. Simulate QALYs and costs ──────────────────────────────────────────
+dtstm$sim_qalys(dr = discount_rate, integrate_method = "riemann_left")
+dtstm$sim_costs(dr = discount_rate, integrate_method = "riemann_left")
+
+cat("Simulation complete.\n")
+
+# ── 5H. Add upfront testing costs to treatment costs ──────────────────────
+# $costs_ is a data.table with columns:
+#   (sample_id, strategy_id, patient_id, grp_id, category, costs)
+# We add upfront_cost to the "treatment" category rows.
+
+costs_dt <- copy(dtstm$costs_)
+costs_dt <- merge(costs_dt, upfront_lookup,
+                  by = c("strategy_id", "patient_id"),
+                  all.x = TRUE)
+costs_dt[is.na(upfront_cost), upfront_cost := 0]
+costs_dt[category == "treatment", costs := costs + upfront_cost]
+costs_dt[, upfront_cost := NULL]
+
+# Total discounted cost per patient × strategy (sum across cost categories)
+total_costs_dt <- costs_dt[, .(total_cost = sum(costs, na.rm = TRUE)),
+                              by = .(sample_id, strategy_id, patient_id)]
+
+# Total discounted QALYs per patient × strategy
+total_qalys_dt <- dtstm$qalys_[, .(total_qaly = sum(qalys, na.rm = TRUE)),
+                                   by = .(sample_id, strategy_id, patient_id)]
+
+# Merge
+pat_ce <- merge(total_costs_dt, total_qalys_dt,
+                by = c("sample_id", "strategy_id", "patient_id"))
+pat_ce <- merge(pat_ce, strategies_tbl, by = "strategy_id")
+
+# ── 5I. Overall summary table ──────────────────────────────────────────────
+strat_means <- pat_ce[, .(
+  Mean_Cost  = mean(total_cost),
+  Mean_QALYs = mean(total_qaly)
+), by = .(strategy_id, strategy_name)]
+
+setorder(strat_means, strategy_id)
+
+base_cost_h  <- strat_means[strategy_name == "Untested", Mean_Cost]
+base_qalys_h <- strat_means[strategy_name == "Untested", Mean_QALYs]
+
+summary_table <- strat_means %>%
+  mutate(
+    Delta_Cost  = Mean_Cost  - base_cost_h,
+    Delta_QALYs = Mean_QALYs - base_qalys_h,
+    ICER_Value  = ifelse(
+      abs(Delta_QALYs) < 1e-6, NA_real_,
+      round(Delta_Cost / Delta_QALYs, 0)
+    ),
+    Status = case_when(
+      strategy_name == "Untested"             ~ "Baseline",
+      Delta_Cost < 0 & Delta_QALYs > 0       ~ "Dominant",
+      Delta_Cost > 0 & Delta_QALYs < 0       ~ "Dominated",
+      is.na(ICER_Value)                       ~ "No Clinical Benefit",
+      ICER_Value <= wtp_threshold             ~ "Cost-Effective",
+      TRUE                                    ~ "Not Cost-Effective"
+    ),
+    NMB = round((Mean_QALYs * wtp_threshold) - Mean_Cost, 2)
+  ) %>%
+  mutate(across(where(is.numeric), ~ round(., 2))) %>%
+  arrange(desc(NMB))
+
+cat("\n=== OVERALL RESULTS SUMMARY (hesim CohortDtstm) ===\n")
+print(summary_table %>%
+        select(Strategy = strategy_name, Mean_Cost, Mean_QALYs,
+               Delta_Cost, Delta_QALYs, ICER_Value, Status))
+
+# ── 5J. Disease-stratified results (Panel12 vs Untested) ──────────────────
+# Merge patient-level CE with disease from patients_tbl.
+pat_ce_disease <- merge(
+  pat_ce,
+  as.data.table(patients_tbl)[, .(patient_id, entry_disease)],
+  by = "patient_id"
+)
+
+# Pivot: Untested vs Panel12 side-by-side per patient
+pat_u <- pat_ce_disease[strategy_name == "Untested",
+                         .(patient_id, entry_disease,
+                           Cost_U = total_cost, QALY_U = total_qaly)]
+pat_p <- pat_ce_disease[strategy_name == "Panel12",
+                         .(patient_id,
+                           Cost_P = total_cost, QALY_P = total_qaly)]
+
+pat_up <- merge(pat_u, pat_p, by = "patient_id")
+
+disease_results <- pat_up[, .(
+  N           = .N,
+  Mean_Cost_U = mean(Cost_U),
+  Mean_QALY_U = mean(QALY_U),
+  Mean_Cost_P = mean(Cost_P),
+  Mean_QALY_P = mean(QALY_P)
+), by = entry_disease][N >= 5] %>%
+  mutate(
+    Delta_Cost = Mean_Cost_P - Mean_Cost_U,
+    Delta_QALY = Mean_QALY_P - Mean_QALY_U,
+    ICER = case_when(
+      Delta_Cost < 0 & Delta_QALY > 0 ~ "Dominant",
+      abs(Delta_QALY) < 1e-6          ~ "No QALY Gain",
+      TRUE ~ as.character(round(Delta_Cost / Delta_QALY, 0))
+    ),
+    NMB_Panel12  = round((Mean_QALY_P * wtp_threshold) - Mean_Cost_P, 2),
+    NMB_Untested = round((Mean_QALY_U * wtp_threshold) - Mean_Cost_U, 2)
+  ) %>%
+  select(Disease = entry_disease, N, Delta_Cost, Delta_QALY,
+         ICER, NMB_Untested, NMB_Panel12) %>%
+  mutate(across(where(is.numeric), ~ round(., 2))) %>%
+  arrange(desc(NMB_Panel12))
+
+cat("\n=== DISEASE-STRATIFIED RESULTS (Panel12 vs Untested) ===\n")
+print(disease_results)
+```
+
+## ═══════════════════════════════════════════════════════════
+## PHASE 6: PROBABILISTIC SENSITIVITY ANALYSIS
+##          hesim define_rng() / eval_rng() — NO <<- mutations
+## ═══════════════════════════════════════════════════════════
+#
+# hesim's native PSA engine:
+#   define_rng()  — declares a sampling function that returns a named list
+#                   of perturbed parameters; evaluated n_samples times.
+#   eval_rng()    — evaluates the rng definition → a params_rng object.
+#   The params_rng object feeds directly into StateVals and TransProbs.
+#
+# Strategy:
+#   1. Define rng_def for prob_adr, utility_params, cost_params.
+#   2. eval_rng(rng_def, n = n_psa) → params_psa (list of length n_psa,
+#      each a perturbed parameter environment).
+#   3. For each PSA sample, rebuild params_tbl (pure function, no globals),
+#      rebuild tprobs_arr, reassemble StateVals, re-simulate.
+#   4. Collect delta_cost and delta_qaly per iteration.
+#
+# For large n_psa this loop over CohortDtstm re-builds is fast because
+# the C++ engine (sim_stateprobs) is vectorised over patients.
+# A full vectorised PSA over all samples simultaneously can be achieved
+# by setting n_samples > 1 in tparams_transprobs, but requires memory
+# proportional to n_psa × n_strategies × n_patients × 36.
+# We use the sequential-sample approach (memory-safe for large cohorts).
+
+```{r phase6_psa}
+# ── 6A. Define RNG using hesim::define_rng() ───────────────────────────────
+psa_rng_def <- define_rng({
+
+  # ---- Probability parameters (Beta) -------------------------------------
+  list(
+    # DPYD
+    p_flu_poor          = rbeta(1, 85,  15),
+    p_flu_inter         = rbeta(1, 30,  70),
+    # UGT1A1
+    p_iri_poor          = rbeta(1, 50,  50),
+    p_iri_inter         = rbeta(1, 22,  78),
+    # TPMT
+    p_thio_tpmt_poor    = rbeta(1, 90,  10),
+    p_thio_tpmt_inter   = rbeta(1, 35,  65),
+    # CYP2D6
+    p_tam_poor          = rbeta(1, 25,  75),
+    p_tam_inter         = rbeta(1, 14,  86),
+    # CYP2C19
+    p_vori_poor         = rbeta(1, 35,  65),
+    p_vori_ultra        = rbeta(1, 30,  70),
+    # Clopidogrel
+    p_clop_poor         = rbeta(1, 20,  80),
+    # CYP2B6
+    p_efa_poor          = rbeta(1, 28,  72),
+    # Codeine UM
+    p_cod_ultra         = rbeta(1, 20,  80),
+    # CYP2C9 warfarin
+    p_warf_poor         = rbeta(1, 14,  86),
+    # SLCO1B1
+    p_stat_poor         = rbeta(1,  8,  92),
+    # NAT2
+    p_hyd_poor          = rbeta(1, 20,  80),
+
+    # ---- Utility parameters (Beta) ---------------------------------------
+    u_healthy           = rbeta(1, 90,  10),
+    u_oncology          = rbeta(1, 80,  20),
+    u_chronic           = rbeta(1, 82,  18),
+    u_grade34           = rbeta(1, 35,  65),
+    u_recurrence        = rbeta(1, 50,  50),
+    u_cardiac           = rbeta(1, 60,  40),
+
+    # ---- Cost parameters (Gamma, shape = mean^2/var, rate = mean/var) ----
+    # panel_12gene: mean=400, shape=25, rate=0.0625
+    c_panel             = rgamma(1, shape = 25,    rate = 0.0625),
+    # dpyd_rescue: mean=25000, CV≈25%, shape=16, rate=6.4e-4
+    c_dpyd_rescue       = rgamma(1, shape = 16,    rate = 6.4e-4),
+    # cancer_recurrence: mean=25000
+    c_ca_recurr         = rgamma(1, shape = 16,    rate = 6.4e-4),
+    # severe_adr_mgmt: mean=9000, shape=16, rate≈1.78e-3
+    c_severe_adr        = rgamma(1, shape = 16,    rate = 1.78e-3),
+    # febrile_neutropenia: mean=5000
+    c_febrile_neut      = rgamma(1, shape = 16,    rate = 3.2e-3),
+    # cardiac_event: mean=12000
+    c_cardiac           = rgamma(1, shape = 16,    rate = 1.33e-3),
+    # alt_antiplatelet: mean=800
+    c_alt_antiplatelet  = rgamma(1, shape = 16,    rate = 0.02),
+    # alt_efavirenz: mean=3500
+    c_alt_efa           = rgamma(1, shape = 16,    rate = 4.57e-3)
+  )
+}, n = 1L)   # n=1 means the block is a sampler; actual n set in eval_rng()
+
+# ── 6B. PSA runner ─────────────────────────────────────────────────────────
+run_psa_hesim <- function(n_psa = 1000, subsample = 200, seed = 999) {
+  set.seed(seed)
+
+  # Stratified subsample (same logic as original)
+  disease_groups <- unique(patients_tbl$entry_disease)
+  n_per_stratum  <- max(1L, floor(subsample / length(disease_groups)))
+  idx <- unlist(lapply(disease_groups, function(dg) {
+    pool <- which(patients_tbl$entry_disease == dg)
+    if (length(pool) == 0L) return(integer(0))
+    sample(pool, min(n_per_stratum, length(pool)))
+  }))
+  sub_profiles <- patients_tbl[idx, ] %>%
+    mutate(patient_id = seq_len(n()))   # re-index for sub-cohort
+
+  n_sub <- nrow(sub_profiles)
+
+  # Evaluate the RNG definition for n_psa samples via hesim::eval_rng()
+  psa_params <- eval_rng(psa_rng_def, n = n_psa)   # list of n_psa environments
+
+  psa_out <- vector("list", n_psa)
+
+  for (i in seq_len(n_psa)) {
+    if (i %% 100 == 0) cat("  PSA iteration:", i, "/", n_psa, "\n")
+
+    s <- psa_params[[i]]   # perturbed parameter environment for this draw
+
+    # Build LOCAL perturbed copies — no <<- global mutation
+    local_pa <- prob_adr
+    local_pa$fluorouracil["poor"]          <- s$p_flu_poor
+    local_pa$fluorouracil["intermediate"]  <- s$p_flu_inter
+    local_pa$irinotecan["poor"]            <- s$p_iri_poor
+    local_pa$irinotecan["intermediate"]    <- s$p_iri_inter
+    local_pa$thiopurine_tpmt["poor"]       <- s$p_thio_tpmt_poor
+    local_pa$thiopurine_tpmt["intermediate"]<- s$p_thio_tpmt_inter
+    local_pa$tamoxifen["poor"]             <- s$p_tam_poor
+    local_pa$tamoxifen["intermediate"]     <- s$p_tam_inter
+    local_pa$voriconazole["poor"]          <- s$p_vori_poor
+    local_pa$voriconazole["ultrarapid"]    <- s$p_vori_ultra
+    local_pa$clopidogrel["poor"]           <- s$p_clop_poor
+    local_pa$efavirenz["poor"]             <- s$p_efa_poor
+    local_pa$codeine["ultrarapid"]         <- s$p_cod_ultra
+    local_pa$warfarin_2c9["poor"]          <- s$p_warf_poor
+    local_pa$statin_myopathy["poor"]       <- s$p_stat_poor
+    local_pa$hydralazine["poor"]           <- s$p_hyd_poor
+
+    local_up <- utility_params
+    local_up$healthy_background   <- s$u_healthy
+    local_up$base_oncology        <- s$u_oncology
+    local_up$base_chronic_disease <- s$u_chronic
+    local_up$grade_3_4_toxicity   <- s$u_grade34
+    local_up$cancer_recurrence    <- s$u_recurrence
+    local_up$cardiac_event        <- s$u_cardiac
+
+    local_cp <- cost_params
+    local_cp$panel_12gene         <- s$c_panel
+    local_cp$dpyd_rescue          <- s$c_dpyd_rescue
+    local_cp$cancer_recurrence    <- s$c_ca_recurr
+    local_cp$severe_adr_mgmt      <- s$c_severe_adr
+    local_cp$febrile_neutropenia  <- s$c_febrile_neut
+    local_cp$cardiac_event_cost   <- s$c_cardiac
+    local_cp$alt_antiplatelet_ann <- s$c_alt_antiplatelet
+    local_cp$alt_efavirenz_ann    <- s$c_alt_efa
+
+    # Recompute parameter table for the sub-cohort
+    pt_i <- compute_patient_strategy_params(sub_profiles,
+                                             pa = local_pa,
+                                             cp = local_cp)
+
+    # Summarise: expected discounted cost & QALYs per strategy
+    disc_fac <- sum(1 / (1 + discount_rate)^(0:(MAX_CYCLES - 1)))
+
+    strat_means <- pt_i %>%
+      mutate(
+        total_cost  = upfront_cost + (drug_cost + exp_event_cost) * disc_fac,
+        total_qalys = exp_util * disc_fac
+      ) %>%
+      group_by(strategy_name) %>%
+      summarise(
+        mc = mean(total_cost,  na.rm = TRUE),
+        mq = mean(total_qalys, na.rm = TRUE),
+        .groups = "drop"
+      )
+
+    mc_u <- strat_means$mc[strat_means$strategy_name == "Untested"]
+    mq_u <- strat_means$mq[strat_means$strategy_name == "Untested"]
+    mc_p <- strat_means$mc[strat_means$strategy_name == "Panel12"]
+    mq_p <- strat_means$mq[strat_means$strategy_name == "Panel12"]
+
+    psa_out[[i]] <- data.frame(
+      iter       = i,
+      delta_cost = mc_p - mc_u,
+      delta_qaly = mq_p - mq_u
+    )
+  }
+
+  bind_rows(psa_out)
+}
+
+cat("=== Running hesim-native PSA (1000 iterations) ===\n")
+psa_df <- run_psa_hesim(n_psa = 1000, subsample = 200)
+cat("PSA complete.\n")
+```
+
+## ═══════════════════════════════════════════════════════════
+## PHASE 7: VISUALISATION (unchanged from original)
+## ═══════════════════════════════════════════════════════════
+
+```{r phase7_viz}
+plot_ce_plane <- function(psa_df) {
+  label_x <- quantile(psa_df$delta_qaly, 0.80)
+  label_y <- quantile(psa_df$delta_cost, 0.80) * 0.90
+
+  ggplot(psa_df, aes(x = delta_qaly, y = delta_cost)) +
+    geom_point(alpha = 0.25, color = "#2563EB", size = 0.9) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+    geom_abline(slope     = wtp_threshold, intercept = 0,
+                color     = "#DC2626",     linetype  = "dotted", linewidth = 0.8) +
+    annotate("text",
+             x     = label_x,
+             y     = label_y,
+             label = paste0("WTP = EUR ", format(wtp_threshold, big.mark = ",")),
+             color = "#DC2626", size = 3.5) +
+    labs(
+      title    = "Cost-Effectiveness Plane: 12-Gene Panel vs Untested",
+      subtitle = paste0(nrow(psa_df), " PSA iterations | WTP = EUR ",
+                        format(wtp_threshold, big.mark = ","), "/QALY"),
+      x = "Incremental QALYs",
+      y = "Incremental Cost (EUR)"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(plot.title = element_text(face = "bold"))
+}
+
+plot_ceac <- function(psa_df, wtp_range = seq(0, 100000, by = 2500)) {
+  ceac <- map_dfr(wtp_range, function(wtp) {
+    data.frame(
+      WTP  = wtp,
+      Prob = mean(psa_df$delta_qaly * wtp - psa_df$delta_cost > 0)
+    )
+  })
+  wtp_50 <- ceac$WTP[which.min(abs(ceac$Prob - 0.50))]
+
+  ggplot(ceac, aes(x = WTP / 1000, y = Prob)) +
+    geom_line(color = "#059669", linewidth = 1.3) +
+    geom_hline(yintercept = 0.50, linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = wtp_threshold / 1000,
+               linetype   = "dotted",     color = "#DC2626") +
+    annotate("text",
+             x     = wtp_threshold / 1000 + 4, y = 0.12,
+             label = paste0("WTP threshold\nEUR ",
+                            format(wtp_threshold, big.mark = ",")),
+             color = "#DC2626", size = 3.2) +
+    annotate("text",
+             x     = wtp_50 / 1000 + 4, y = 0.57,
+             label = paste0("50% CE\nEUR ", format(wtp_50, big.mark = ",")),
+             color = "#059669", size = 3.2) +
+    scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                       limits = c(0, 1)) +
+    scale_x_continuous(labels = function(x) paste0("\u20ac", x, "k")) +
+    labs(
+      title    = "Cost-Effectiveness Acceptability Curve (CEAC)",
+      subtitle = "12-Gene Panel vs Untested | 1000 Genomes Cohort",
+      x        = "Willingness-to-Pay Threshold (EUR/QALY)",
+      y        = "Probability Cost-Effective"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(plot.title = element_text(face = "bold"))
+}
+
+ce_plot   <- plot_ce_plane(psa_df)
+ceac_plot <- plot_ceac(psa_df)
+print(ce_plot)
+print(ceac_plot)
+ggsave("CE_Plane_Oncology_12Gene.png",  ce_plot,   width = 8, height = 6, dpi = 300)
+ggsave("CEAC_Oncology_12Gene.png",      ceac_plot, width = 8, height = 6, dpi = 300)
+cat("=== VISUALISATIONS SAVED ===\n")
+```

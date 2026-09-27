@@ -1,0 +1,796 @@
+---
+title: "Untitled"
+output: html_document
+date: "2026-06-20"
+---
+
+# PGx PHARMACOECONOMIC MICROSIMULATION
+
+12-Gene CPIC Panel \| Evidence-Based Parameters \| June 2026
+
+> **STATUS: legacy / exploratory prototype.** Superseded by
+> `03_microsimulation_12gene_hesim.Rmd`, which is the current hesim-native
+> model. Kept here for reference on the earlier 6-gene approach; not
+> maintained further.
+
+# ---- 0. DEPENDENCIES -------------------------------
+
+```{r}
+library(tidyverse) 
+library(purrr)
+
+```
+
+# PHASE 1: BASELINE PATIENT PROFILES FROM REAL DATA
+
+```{r}
+build_patient_profiles <- function(df) {
+  # df must contain: Sample, Gene, CPIC_Feature, Major, Superpopulation code, Sex
+  
+  severity_order <- c(
+    "poor", "indeterminate", "intermediate",
+    "normal", "rapid", "ultrarapid", "Unspecified"
+  )
+  
+  pgx_wide <- df %>%
+    # 1. Added 'Major' to the select statement
+    select(Sample, Gene, CPIC_Feature, Major, `Superpopulation code`, Sex) %>%
+    distinct() %>%
+    mutate(
+      CPIC_Feature = if_else(
+        is.na(CPIC_Feature) | CPIC_Feature == "",
+        "Unspecified", CPIC_Feature
+      ),
+      CPIC_Feature = factor(CPIC_Feature, levels = severity_order, ordered = TRUE)
+    ) %>%
+    group_by(Sample, Gene) %>%
+    # 2. Summarize both the phenotype and the allele safely
+    summarise(
+      phenotype = as.character(min(CPIC_Feature, na.rm = TRUE)),
+      allele    = first(na.omit(Major)), # Grabs the diplotype, ignoring NAs
+      .groups   = "drop"
+    ) %>%
+    # 3. Pivot wider for BOTH values
+    pivot_wider(
+      names_from  = Gene,
+      values_from = c(phenotype, allele),
+      values_fill = list(phenotype = "Unspecified", allele = "Unknown")
+    )
+  
+  meta <- df %>%
+    select(Sample, Sex, `Superpopulation code`) %>%
+    distinct(Sample, .keep_all = TRUE) %>%
+    rename(superpop = `Superpopulation code`)
+  
+  pgx_wide %>%
+    left_join(meta, by = "Sample") %>%
+    mutate(
+      patient_id = row_number(),
+      age        = sample(18:75, n(), replace = TRUE)
+    )
+}
+```
+
+#### Loading Dataset
+
+```{r}
+df <- read_tsv("Final_Annotated_Dataset_all_info_vep.tsv")
+patient_profiles <- build_patient_profiles(df)
+
+```
+
+### Adding Clinical Context for simulation
+
+```{r}
+set.seed(42) 
+patient_profiles <- patient_profiles %>%
+  mutate(
+    # 1. Route patients using exact major alleles OR rare-variant CPIC phenotypes
+    primary_disease = case_when(
+      allele_DPYD %in% c("*2A/*2A", "*13/*13", "*2A/*13", "*1/*2A", "*1/*13") | phenotype_DPYD %in% c("poor", "intermediate") ~ "Colorectal_Cancer",
+      
+      allele_UGT1A1 %in% c("*28/*28", "*6/*6", "*6/*28") | phenotype_UGT1A1 %in% c("poor", "intermediate") ~ "Colorectal_Cancer",
+      
+      (allele_TPMT %in% c("*3A/*3A", "*3B/*3B", "*3C/*3C", "*2/*2", "*2/*3A") | phenotype_TPMT %in% c("poor", "intermediate")) | 
+        (allele_NUDT15 %in% c("*2/*2", "*3/*3", "*2/*3") | phenotype_NUDT15 %in% c("poor", "intermediate")) ~ "Leukemia_ALL",
+      
+      allele_CYP2D6 %in% c("*3/*3", "*4/*4", "*5/*5", "*4/*5", "*3/*4", "*1/*1xN", "*2/*2xN") | phenotype_CYP2D6 %in% c("poor", "intermediate", "ultrarapid") ~ "Breast_Cancer",
+      
+      allele_CYP2C19 %in% c("*2/*2", "*2/*3", "*3/*3", "*17/*17", "*1/*17", "*2/*17") | phenotype_CYP2C19 %in% c("poor", "ultrarapid") ~ "Leukemia_ALL",
+      
+      TRUE ~ sample(
+        c("Colorectal_Cancer", "Breast_Cancer", "Leukemia_ALL", "Gastrointestinal_Cancer"),
+        n(), replace = TRUE, prob = c(0.40, 0.30, 0.15, 0.15)
+      )
+    ),
+    
+    # 2. Map the target drug utilizing the exact same hybrid logic
+    target_drug = case_when(
+      primary_disease == "Colorectal_Cancer" & (allele_DPYD %in% c("*2A/*2A", "*13/*13", "*2A/*13", "*1/*2A", "*1/*13") | phenotype_DPYD %in% c("poor", "intermediate")) ~ "Fluorouracil",
+      
+      primary_disease == "Colorectal_Cancer" & (allele_UGT1A1 %in% c("*28/*28", "*6/*6", "*6/*28") | phenotype_UGT1A1 %in% c("poor", "intermediate")) ~ "Irinotecan",
+      
+      primary_disease == "Leukemia_ALL" & ((allele_TPMT %in% c("*3A/*3A", "*3B/*3B", "*3C/*3C", "*2/*2", "*2/*3A") | phenotype_TPMT %in% c("poor", "intermediate")) | (allele_NUDT15 %in% c("*2/*2", "*3/*3", "*2/*3") | phenotype_NUDT15 %in% c("poor", "intermediate"))) ~ "Mercaptopurine",
+      
+      primary_disease == "Breast_Cancer" & (allele_CYP2D6 %in% c("*3/*3", "*4/*4", "*5/*5", "*4/*5", "*3/*4", "*1/*1xN", "*2/*2xN") | phenotype_CYP2D6 %in% c("poor", "intermediate", "ultrarapid")) ~ "Tamoxifen",
+      
+      primary_disease == "Leukemia_ALL" & (allele_CYP2C19 %in% c("*2/*2", "*2/*3", "*3/*3", "*17/*17", "*1/*17", "*2/*17") | phenotype_CYP2C19 %in% c("poor", "ultrarapid")) ~ "Voriconazole",
+      
+      primary_disease == "Colorectal_Cancer" ~ "Fluorouracil", 
+      primary_disease == "Breast_Cancer" ~ "Tamoxifen",
+      primary_disease == "Leukemia_ALL" ~ "Mercaptopurine",
+      TRUE ~ "Standard_Chemo" 
+    ),
+    
+    # 3. Simulate concomitant meds for drug-drug interaction (DDI) phenoconversion modeling
+    concomitant_meds = sample(
+      c("None", "Paroxetine", "Fluoxetine", "Omeprazole"), 
+      n(), replace = TRUE,
+      prob = c(0.85, 0.05, 0.05, 0.05) 
+    )
+  )
+
+# --- 3. VERIFY THE DRUG MAPPING ---
+# Checking a sample of patients with high-risk variations (updated with new column names)
+patient_profiles %>% 
+  filter(
+    phenotype_DPYD == "poor" | 
+      phenotype_UGT1A1 == "poor" | 
+      phenotype_TPMT == "poor" | 
+      phenotype_CYP2D6 == "poor"
+  ) %>% 
+  select(Sample, primary_disease, target_drug, phenotype_DPYD, phenotype_UGT1A1, phenotype_TPMT, phenotype_CYP2D6) %>% 
+  head(10)
+```
+
+# PHASE 2: EVIDENCE-BASED PARAMETER MATRICES (ONCOLOGY 6-GENE)
+
+#### ---- 2A. ADR / THERAPEUTIC FAILURE PROBABILITIES -----------
+
+"normal" = NM/EM throughout. Note: For oncology, "ADR" encompasses both severe drug toxicity (e.g., DPYD/Fluorouracil) AND therapeutic efficacy failure (e.g., CYP2D6/Tamoxifen recurrence).
+
+```{r}
+prob_adr <- list(
+  
+  # DPYD → 5-FLUOROURACIL / CAPECITABINE
+  # Per-course grade ≥3 toxicity (neutropenia, mucositis, diarrhoea)
+  # EMA mandatory 2020 | FDA boxed warning 2025
+  fluorouracil = c(
+    normal        = 0.100,
+    intermediate  = 0.300,
+    poor          = 0.850,
+    indeterminate = 0.200,
+    Unspecified   = 0.150
+  ),
+  
+  # UGT1A1 → IRINOTECAN
+  # Per-course grade ≥3 neutropenia / febrile neutropenia
+  # Prospective n=350 with 30% dose reduction (ScienceDirect 2022)
+  # Meta-analysis n=1698 Chinese patients PMC11958982
+  irinotecan = c(
+    normal        = 0.110,
+    intermediate  = 0.220,
+    poor          = 0.500,
+    indeterminate = 0.200,
+    Unspecified   = 0.150
+  ),
+  
+  # TPMT → THIOPURINES (Mercaptopurine / Azathioprine)
+  # Per-course severe myelosuppression (grade 3–4 neutropenia)
+  # ARUP 2024 | CPIC 2019 PMID 30447069 | Evans 2001
+  thiopurine_tpmt = c(
+    normal        = 0.050,
+    intermediate  = 0.350,
+    poor          = 0.900,
+    indeterminate = 0.200,
+    Unspecified   = 0.100
+  ),
+  
+  # NUDT15 → THIOPURINES (Mercaptopurine / Azathioprine)
+  # Additive myelosuppression risk, primarily in East Asian/Hispanic populations
+  # PMC12371948 | Frontiers Pharmacol 2022
+  thiopurine_nudt15 = c(
+    normal        = 0.050,
+    intermediate  = 0.300,
+    poor          = 0.850,
+    indeterminate = 0.200,
+    Unspecified   = 0.100
+  ),
+  
+  # CYP2D6 → TAMOXIFEN
+  # Probability of therapeutic failure / breast cancer recurrence
+  # PMs: Cannot convert tamoxifen to active endoxifen
+  # UMs: Standard efficacy, but slight risk of increased hot flashes/intolerance
+  # CPIC Tamoxifen 2018 PMID 29385237
+  tamoxifen = c(
+    ultrarapid    = 0.100, # Assuming slight non-compliance due to side effects
+    normal        = 0.080, # Baseline recurrence risk
+    intermediate  = 0.140, # Reduced endoxifen levels
+    poor          = 0.250, # High risk of therapeutic failure
+    indeterminate = 0.120,
+    Unspecified   = 0.120
+  ),
+  
+  # CYP2C19 → VORICONAZOLE (Antifungal during Leukemia Immunosuppression)
+  # PMs: Severe hepatotoxicity / visual disturbances due to supratherapeutic levels
+  # UMs: Breakthrough fungal infections (therapeutic failure) due to subtherapeutic levels
+  # CPIC Voriconazole 2016 PMID 27997040
+  voriconazole = c(
+    ultrarapid    = 0.300, # High risk of fungal breakthrough
+    rapid         = 0.200, 
+    normal        = 0.080, # Baseline toxicity/failure
+    intermediate  = 0.150, 
+    poor          = 0.350, # High risk of hepatotoxicity
+    indeterminate = 0.150,
+    Unspecified   = 0.120
+  )
+)
+```
+
+#### ---- 2B. UTILITY WEIGHTS -------------------
+
+```{r}
+# EQ-5D population norms | Published Oncology PGx economic models
+
+utility_params <- list(
+  base_oncology         = 0.800,  # Baseline utility during active/maintenance cancer treatment
+  grade_1_2_toxicity    = 0.720,  # Mild/Moderate reversible ADR (e.g., standard chemo nausea)
+  grade_3_4_toxicity    = 0.350,  # Severe ADR requiring hospitalisation (e.g., severe neutropenia from DPYD/UGT1A1/TPMT)
+  hepatotoxicity_acute  = 0.400,  # Acute liver injury (CYP2C19 PMs on Voriconazole)
+  severe_infection      = 0.350,  # Breakthrough fungal infection (CYP2C19 UMs failing Voriconazole)
+  cancer_recurrence     = 0.500,  # Therapeutic failure/relapse state (CYP2D6 PMs failing Tamoxifen)
+  death                 = 0.000
+)
+```
+
+### ---- 2C. COST PARAMETERS (EUR, 2026 ) ----
+
+```{r}
+# ---- 2C. COST PARAMETERS (EUR, 2026) ----
+# Anchored to: German DRG, PREPARE/U-PGx study (Netherlands, 2025/2026),
+# EMA/GKV drug pricing, and published European oncology economic literature.
+
+cost_params <- list(
+  
+  # --- Testing costs (upfront, one-time) ---
+  # Source: PREPARE study mean €124 (12-gene, multinational); German lab ranges
+  single_DPYD        = 120,    # EMA-mandated; standard in DE/NL labs
+  single_UGT1A1      = 100,    # Simpler assay
+  single_TPMT        = 100,    # GKV-reimbursed in Germany
+  single_CYP2D6      = 150,    # Complex CNV/structural variant assay
+  single_CYP2C19     = 120,    # Mid-tier complexity
+  panel_6gene        = 250,    # Oncology-focused; within PREPARE-validated range
+  panel_12gene       = 400,    # Clinical-grade with interpretation
+  wgs                = 2000,   # Clinical 30x oncology WGS (§64e pilot, Germany)
+  
+  # --- Drug costs (annual or per-course) ---
+  # Source: GKV pricing, EU comparator studies, PMC8752537 (cancer drug prices)
+  fluorouracil_course= 500,    # Drug + pharmacy prep + infusion chair time
+  alt_chemo_course   = 1000,   # Capecitabine oral or oxaliplatin-based regimen
+  irinotecan_cycle   = 600,    # Generic irinotecan; per FOLFIRI cycle
+  mercaptopurine_ann = 400,    # GENERIC — very cheap in EU (€0.19/DDD in NL)
+  alt_immuno_annual  = 1100,   # Generic mycophenolate mofetil + monitoring
+  tamoxifen_annual   = 100,    # Generic tamoxifen 20mg; accurate for Germany
+  alt_endocrine_ann  = 600,    # Generic anastrozole/letrozole in Germany
+  voriconazole_course= 1500,   # Generic oral ± IV step-down, 12 weeks + monitoring
+  alt_antifungal_crs = 5000,   # Isavuconazole (Cresemba) full course in Germany
+  
+  # --- Event / hospitalisation costs (German DRG 2024) ---
+  # ICU: €927-1,462/day (non-vented); General ward: €414/day (PMC10790444)
+  mild_adr_mgmt      = 200,    # Outpatient: consultation + supportive meds
+  moderate_adr_mgmt  = 3000,   # 4-5 day general ward admission
+  severe_adr_mgmt    = 9000,   # 5-7 day ICU admission (non-vented)
+  fatal_adr_mgmt     = 15000,  # Terminal oncology ICU care
+  febrile_neutropenia= 5000,   # Add-on FN-specific costs (G-CSF, cultures, abx)
+  # NOTE: Use as supplement to severe_adr_mgmt, not standalone
+  hepatotoxicity     = 5000,   # 4-6 day hepatology admission + LFT/imaging
+  dpyd_rescue        = 25000,  # Uridine triacetate compassionate use (EU pricing)
+  cancer_recurrence  = 25000   # Initial relapse treatment episode (2nd line endocrine/chemo)
+)
+
+# ---- 2D. GLOBAL MODEL SETTINGS ----
+discount_rate  <- 0.03     # 3% annual — EUnetHTA / IQWiG standard
+wtp_threshold  <- 50000    # EUR/QALY — oncology standard (DE/NL); PREPARE CRC ICER was ~€13k
+```
+
+# PHASE 3: PHENOCOPYING & EFFECTIVE PHENOTYPE ENGINE
+
+### --- 3A. DRUG-GENE INHIBITOR MAP ---
+
+```{r}
+# Drug-gene inhibitor map: Concomitant drugs that phenocopy PM status
+# Sourced from CPIC guidelines and the Flockhart Interaction Table
+inhibitor_map <- list(
+  CYP2D6  = c("Fluoxetine", "Paroxetine", "Bupropion", "Quinidine", "Duloxetine", "Terbinafine"),
+  CYP2C19 = c("Omeprazole", "Esomeprazole", "Fluvoxamine", "Fluconazole", "Ticlopidine"),
+  DPYD    = c("Brivudine", "Sorivudine"), 
+  UGT1A1  = c("Atazanavir", "Indinavir", "Ketoconazole", "Sorafenib", "Nilotinib"),
+  TPMT    = c("Sulfasalazine", "Mesalazine", "Olsalazine", "Balsalazide"), 
+  NUDT15  = character(0) # No established clinical inhibitors
+)
+
+# Core Phenocopy Engine
+determine_effective_phenotype <- function(gene, genotype, concomitant_meds) {
+  inhibitors <- inhibitor_map[[gene]]
+  
+  # Check if the gene has mapped inhibitors and if the patient is taking any
+  if (!is.null(inhibitors) && length(inhibitors) > 0 && any(concomitant_meds %in% inhibitors)) {
+    # If they are taking a strong inhibitor, their normal functional status is suppressed
+    if (genotype %in% c("normal", "rapid", "ultrarapid", "intermediate")) {
+      return("poor")   # Phenocopy: inhibitor converts to functional PM
+    }
+  }
+  return(genotype)
+}
+
+# TPMT + NUDT15 combined thiopurine risk (additive gene interaction)
+get_thiopurine_risk <- function(tpmt_pheno, nudt15_pheno) {
+  p_tpmt   <- prob_adr$thiopurine_tpmt[tpmt_pheno]
+  p_nudt15 <- prob_adr$thiopurine_nudt15[nudt15_pheno]
+  
+  # Safety catch for missing data
+  if (is.na(p_tpmt))   p_tpmt   <- prob_adr$thiopurine_tpmt["Unspecified"]
+  if (is.na(p_nudt15)) p_nudt15 <- prob_adr$thiopurine_nudt15["Unspecified"]
+  
+  # Additive penalty when both genes carry high-risk variants
+  both_variant <- (tpmt_pheno %in% c("intermediate","poor")) &
+    (nudt15_pheno %in% c("intermediate","poor"))
+  
+  base_risk <- max(p_tpmt, p_nudt15)
+  
+  # If dual variants exist, increase risk but cap at 95% certainty
+  if (both_variant) {
+    base_risk <- min(base_risk * 1.2, 0.95)
+  }
+  
+  return(unname(base_risk))
+}
+```
+
+# PHASE 4: INDIVIDUAL LIFETIME SIMULATION FUNCTION
+
+DISEASE & DRUG → GENE mapping: Colorectal_Cancer → Fluorouracil → DPYD Colorectal_Cancer → Irinotecan → UGT1A1 Breast_Cancer → Tamoxifen → CYP2D6 Leukemia_ALL → Mercaptopurine → TPMT + NUDT15 Leukemia_ALL → Voriconazole → CYP2C19
+
+```{r}
+simulate_individual <- function(patient_row,
+                                strategy   = "Untested",
+                                max_cycles = 30) {
+  
+  # ---- 1. Initialise State ---------------------------------
+  is_dead                  <- FALSE
+  has_cancer_recurrence    <- FALSE  # Specific to Tamoxifen failure
+  has_chronic_organ_damage <- FALSE  # Specific to severe chemo/hepatic toxicity
+  cum_cost                 <- 0
+  cum_qalys                <- 0
+  current_age              <- patient_row$age
+  disease                  <- patient_row$primary_disease
+  target_drug              <- patient_row$target_drug
+  meds                     <- patient_row$concomitant_meds
+  
+  # ---- 2. Assign Upfront Testing Cost ----------------------
+  cum_cost <- switch(strategy,
+                     "Untested"   = 0,
+                     "SingleGene" = switch(target_drug,
+                                           "Fluorouracil"   = cost_params$single_DPYD,
+                                           "Irinotecan"     = cost_params$single_UGT1A1,
+                                           "Mercaptopurine" = cost_params$single_TPMT, 
+                                           "Tamoxifen"      = cost_params$single_CYP2D6,
+                                           "Voriconazole"   = cost_params$single_CYP2C19,
+                                           "Standard_Chemo" = 0,
+                                           0
+                     ),
+                     "Panel6"     = cost_params$panel_6gene,
+                     "WGS"        = cost_params$wgs,
+                     0
+  )
+  
+  # ---- 3. Retrieve Raw Phenotypes --------------------------
+  get_pheno <- function(col_name) {
+    val <- as.character(patient_row[[col_name]])
+    if (is.null(val) || is.na(val) || val == "") return("Unspecified")
+    val
+  }
+  
+  raw_DPYD    <- get_pheno("phenotype_DPYD")
+  raw_UGT1A1  <- get_pheno("phenotype_UGT1A1")
+  raw_TPMT    <- get_pheno("phenotype_TPMT")
+  raw_NUDT15  <- get_pheno("phenotype_NUDT15")
+  raw_CYP2D6  <- get_pheno("phenotype_CYP2D6")
+  raw_CYP2C19 <- get_pheno("phenotype_CYP2C19")
+  
+  # ---- 4. Apply Phenocopying -------------------------------
+  eff_DPYD    <- determine_effective_phenotype("DPYD",    raw_DPYD,    meds)
+  eff_UGT1A1  <- determine_effective_phenotype("UGT1A1",  raw_UGT1A1,  meds)
+  eff_TPMT    <- determine_effective_phenotype("TPMT",    raw_TPMT,    meds)
+  eff_CYP2D6  <- determine_effective_phenotype("CYP2D6",  raw_CYP2D6,  meds)
+  eff_CYP2C19 <- determine_effective_phenotype("CYP2C19", raw_CYP2C19, meds)
+  eff_NUDT15  <- raw_NUDT15
+  
+  is_actionable <- function(pheno) {
+    pheno %in% c("poor", "intermediate", "indeterminate", "ultrarapid", "rapid")
+  }
+  
+  # ---- 5. CYCLE LOOP INIT ----------------------------------
+  for (cycle in 1:max_cycles) {
+    if (is_dead)             break
+    if (current_age >= 100) { is_dead <- TRUE; break }
+    
+    # Base utility and cost for the year
+    cycle_utility <- utility_params$base_oncology
+    cycle_cost    <- 0
+    
+    # Apply specific chronic state penalties
+    if (has_cancer_recurrence) {
+      cycle_utility <- utility_params$cancer_recurrence
+    } else if (has_chronic_organ_damage) {
+      # Apply a custom 15% decrement for living with chronic organ strain post-ICU
+      cycle_utility <- cycle_utility - 0.150 
+    }
+    
+    # ====================================================
+    # CLINICAL EVENT ENGINE
+    # ====================================================
+    p_event     <- NA_real_
+    drug_cost   <- 0
+    
+    if (target_drug == "Fluorouracil") {
+      if (strategy != "Untested" && is_actionable(eff_DPYD)) {
+        drug_cost <- cost_params$alt_chemo_course
+        p_event   <- prob_adr$fluorouracil["normal"] * 0.80
+      } else {
+        drug_cost <- cost_params$fluorouracil_course
+        p_event   <- prob_adr$fluorouracil[eff_DPYD]
+      }
+    }
+    else if (target_drug == "Irinotecan") {
+      if (strategy != "Untested" && is_actionable(eff_UGT1A1)) {
+        drug_cost <- cost_params$irinotecan_cycle
+        p_event   <- 0.065
+      } else {
+        drug_cost <- cost_params$irinotecan_cycle
+        p_event   <- prob_adr$irinotecan[eff_UGT1A1]
+      }
+    }
+    else if (target_drug == "Mercaptopurine") {
+      p_combined <- get_thiopurine_risk(eff_TPMT, eff_NUDT15)
+      if (strategy != "Untested" && (is_actionable(eff_TPMT) || is_actionable(eff_NUDT15))) {
+        drug_cost <- cost_params$alt_immuno_annual
+        p_event   <- prob_adr$thiopurine_tpmt["normal"] * 1.15
+      } else {
+        drug_cost <- cost_params$mercaptopurine_ann
+        p_event   <- p_combined
+      }
+    }
+    else if (target_drug == "Tamoxifen") {
+      if (strategy != "Untested" && eff_CYP2D6 %in% c("poor", "intermediate")) {
+        drug_cost <- cost_params$alt_endocrine_ann
+        p_event   <- prob_adr$tamoxifen["normal"]
+      } else {
+        drug_cost <- cost_params$tamoxifen_annual
+        p_event   <- prob_adr$tamoxifen[eff_CYP2D6]
+      }
+    }
+    else if (target_drug == "Voriconazole") {
+      if (strategy != "Untested" && eff_CYP2C19 %in% c("poor", "ultrarapid", "rapid")) {
+        drug_cost <- cost_params$alt_antifungal_crs
+        p_event   <- prob_adr$voriconazole["normal"]
+      } else {
+        drug_cost <- cost_params$voriconazole_course
+        p_event   <- prob_adr$voriconazole[eff_CYP2C19]
+      }
+    }
+    else {
+      p_event   <- 0.050
+      drug_cost <- 1000
+    }
+    
+    if (is.na(p_event) || !is.finite(p_event)) p_event <- 0.050
+    p_event <- max(0, min(p_event, 0.999))
+    
+    cycle_cost <- cycle_cost + drug_cost
+    
+    # ====================================================
+    # MONTE CARLO EVENT DRAW 
+    # ====================================================
+    if (runif(1) < p_event) {
+      sev <- runif(1)
+      
+      if (target_drug %in% c("Fluorouracil", "Irinotecan", "Mercaptopurine")) {
+        if (sev < 0.05) { 
+          is_dead <- TRUE
+          cycle_cost <- cycle_cost + cost_params$fatal_adr_mgmt +
+            if (target_drug == "Fluorouracil") cost_params$dpyd_rescue else 0
+          cycle_utility <- utility_params$death
+        } else if (sev < 0.25) { 
+          has_chronic_organ_damage <- TRUE 
+          cycle_cost <- cycle_cost + cost_params$severe_adr_mgmt + cost_params$febrile_neutropenia
+          # Use min() so acute utility doesn't artificially raise chronic utility
+          cycle_utility <- min(cycle_utility, utility_params$grade_3_4_toxicity)
+        } else { 
+          cycle_cost <- cycle_cost + cost_params$moderate_adr_mgmt
+          cycle_utility <- min(cycle_utility, utility_params$grade_1_2_toxicity)
+        }
+        
+      } else if (target_drug == "Tamoxifen") {
+        if (sev < 0.10) { 
+          is_dead <- TRUE
+          cycle_cost <- cycle_cost + cost_params$fatal_adr_mgmt
+          cycle_utility <- utility_params$death
+        } else { 
+          has_cancer_recurrence <- TRUE 
+          cycle_cost <- cycle_cost + cost_params$cancer_recurrence
+          cycle_utility <- utility_params$cancer_recurrence
+        }
+        
+      } else if (target_drug == "Voriconazole") {
+        if (sev < 0.15) { 
+          is_dead <- TRUE
+          cycle_cost <- cycle_cost + cost_params$fatal_adr_mgmt
+          cycle_utility <- utility_params$death
+        } else if (sev < 0.40) { 
+          has_chronic_organ_damage <- TRUE
+          cycle_cost <- cycle_cost + cost_params$hepatotoxicity
+          cycle_utility <- min(cycle_utility, utility_params$hepatotoxicity_acute)
+        } else {
+          cycle_cost <- cycle_cost + cost_params$moderate_adr_mgmt
+          cycle_utility <- min(cycle_utility, utility_params$grade_1_2_toxicity)
+        }
+        
+      } else {
+        cycle_cost <- cycle_cost + cost_params$mild_adr_mgmt
+        cycle_utility <- min(cycle_utility, utility_params$grade_1_2_toxicity)
+      }
+    }
+    
+    # ====================================================
+    # DISCOUNTING AND ACCUMULATION
+    # ====================================================
+    disc        <- (1 + discount_rate)^(cycle - 1)
+    cum_cost    <- cum_cost    + cycle_cost    / disc
+    cum_qalys   <- cum_qalys   + cycle_utility / disc
+    
+    current_age <- current_age + 1
+    
+  } # end cycle loop
+  
+  return(data.frame(cost = cum_cost, qalys = cum_qalys))
+}
+```
+
+# PHASE 5: COHORT SIMULATION & ICER TABLE (ONCOLOGY)
+
+```{r}
+run_cohort <- function(profiles, strategy, max_cycles = 30, seed = 123) {
+  set.seed(seed)
+  cat("  Running:", strategy, "...\n")
+  # map_dfr preserves row order, which is critical for downstream joining
+  map_dfr(1:nrow(profiles), function(i) {
+    simulate_individual(profiles[i, ], strategy = strategy, max_cycles = max_cycles)
+  })
+}
+
+# Updated to the specific strategies we mapped in Phase 4
+strategies <- c("Untested", "SingleGene", "Panel6", "WGS")
+
+cat("\n=== Running cohort simulations ===\n")
+results_all <- setNames(
+  lapply(strategies, function(s) run_cohort(patient_profiles, s)),
+  strategies
+)
+
+# ---- Aggregate Summary & ICER Table -----------------------
+summary_table <- map_dfr(strategies, function(s) {
+  r <- results_all[[s]]
+  data.frame(
+    Strategy   = s,
+    Mean_Cost  = mean(r$cost),
+    Mean_QALYs = mean(r$qalys),
+    SD_Cost    = sd(r$cost),
+    SD_QALYs   = sd(r$qalys)
+  )
+})
+
+# Extract the strict baseline ("Untested") for incremental comparisons
+base_cost  <- summary_table$Mean_Cost[summary_table$Strategy == "Untested"]
+base_qalys <- summary_table$Mean_QALYs[summary_table$Strategy == "Untested"]
+
+summary_table <- summary_table %>%
+  mutate(
+    Delta_Cost  = Mean_Cost - base_cost,
+    Delta_QALYs = Mean_QALYs - base_qalys,
+    
+    # Standard HEOR ICER categorization
+    ICER_Value  = round(Delta_Cost / Delta_QALYs, 0),
+    Status      = case_when(
+      Strategy == "Untested" ~ "Baseline",
+      Delta_Cost < 0 & Delta_QALYs > 0  ~ "Dominant (Cost-Saving & Better)",
+      Delta_Cost > 0 & Delta_QALYs < 0  ~ "Dominated (More Costly & Worse)",
+      Delta_QALYs == 0                  ~ "No Clinical Benefit",
+      ICER_Value <= wtp_threshold       ~ "Cost-Effective",
+      TRUE                              ~ "Not Cost-Effective"
+    ),
+    
+    # Net Monetary Benefit (NMB)
+    NMB = round((Mean_QALYs * wtp_threshold) - Mean_Cost, 2)
+  ) %>%
+  # Clean up formatting for display
+  mutate(across(where(is.numeric), ~round(., 2))) %>%
+  arrange(desc(NMB)) # Sort by highest Net Monetary Benefit
+
+cat("\n=== OVERALL RESULTS SUMMARY ===\n")
+print(summary_table %>% select(Strategy, Mean_Cost, Mean_QALYs, Delta_Cost, Delta_QALYs, ICER_Value, Status))
+
+
+# ---- Disease-Stratified Breakdown (Optimized) -------------
+cat("\n=== DISEASE-STRATIFIED RESULTS (Panel6 vs Untested) ===\n")
+
+# Bypassing re-simulation by directly binding the pre-calculated results
+disease_results <- patient_profiles %>%
+  select(primary_disease) %>%
+  bind_cols(
+    Cost_U = results_all[["Untested"]]$cost,
+    QALY_U = results_all[["Untested"]]$qalys,
+    Cost_P = results_all[["Panel6"]]$cost,
+    QALY_P = results_all[["Panel6"]]$qalys
+  ) %>%
+  group_by(primary_disease) %>%
+  summarise(
+    N            = n(),
+    Mean_Cost_U  = mean(Cost_U),
+    Mean_QALY_U  = mean(QALY_U),
+    Mean_Cost_P  = mean(Cost_P),
+    Mean_QALY_P  = mean(QALY_P),
+    .groups      = "drop"
+  ) %>%
+  filter(N >= 10) %>% # Filter out tiny cohorts
+  mutate(
+    Delta_Cost = Mean_Cost_P - Mean_Cost_U,
+    Delta_QALY = Mean_QALY_P - Mean_QALY_U,
+    
+    ICER = case_when(
+      Delta_Cost < 0 & Delta_QALY > 0 ~ "Dominant",
+      Delta_QALY <= 0                 ~ "No QALY Gain",
+      TRUE                            ~ as.character(round(Delta_Cost / Delta_QALY, 0))
+    ),
+    
+    NMB_Panel6   = round((Mean_QALY_P * wtp_threshold) - Mean_Cost_P, 2),
+    NMB_Untested = round((Mean_QALY_U * wtp_threshold) - Mean_Cost_U, 2)
+  ) %>%
+  select(Disease = primary_disease, N, Delta_Cost, Delta_QALY, ICER, NMB_Untested, NMB_Panel6) %>%
+  mutate(across(where(is.numeric), ~round(., 2))) %>%
+  arrange(desc(NMB_Panel6))
+
+print(disease_results)
+```
+
+# PHASE 6: PROBABILISTIC SENSITIVITY ANALYSIS (PSA) - ONCOLOGY
+
+```{r}
+run_psa <- function(n_iter = 1000, subsample = 200, seed = 999) {
+  set.seed(seed)
+  
+  # Create a reference for resetting values automatically
+  ref_prob_adr    <- prob_adr
+  ref_cost_params <- cost_params
+  ref_utility     <- utility_params
+  
+  psa_out <- vector("list", n_iter)
+  
+  for (i in 1:n_iter) {
+    if (i %% 100 == 0) cat("  PSA iteration:", i, "/", n_iter, "\n")
+    
+    # --- Sample probability parameters (Beta distributions) ---
+    prob_adr$fluorouracil["poor"]         <<- rbeta(1, 85, 15)
+    prob_adr$fluorouracil["intermediate"] <<- rbeta(1, 30, 70)
+    prob_adr$irinotecan["poor"]           <<- rbeta(1, 50, 50)
+    prob_adr$thiopurine_tpmt["poor"]      <<- rbeta(1, 90, 10)
+    prob_adr$tamoxifen["poor"]            <<- rbeta(1, 25, 75)
+    prob_adr$voriconazole["poor"]         <<- rbeta(1, 35, 65)
+    
+    # --- Sample utility parameters ---
+    utility_params$base_oncology          <<- rbeta(1, 80, 20)
+    utility_params$grade_3_4_toxicity     <<- rbeta(1, 35, 65)
+    
+    # --- Sample oncology cost parameters (Gamma distributions) ---
+    cost_params$panel_6gene          <<- rgamma(1, shape = 25, rate = 0.1) # Mean ~250
+    cost_params$dpyd_rescue          <<- rgamma(1, shape = 16, rate = 0.0004) # Mean ~40k
+    cost_params$cancer_recurrence    <<- rgamma(1, shape = 16, rate = 0.0006) # Mean ~26k
+    
+    # --- Run subsample ---
+    idx <- sample(1:nrow(patient_profiles), subsample)
+    sub <- patient_profiles[idx, ]
+    
+    r_u <- map_dfr(1:nrow(sub), function(j) simulate_individual(sub[j, ], "Untested"))
+    r_p <- map_dfr(1:nrow(sub), function(j) simulate_individual(sub[j, ], "Panel6"))
+    
+    psa_out[[i]] <- data.frame(
+      iter       = i,
+      delta_cost = mean(r_p$cost) - mean(r_u$cost),
+      delta_qaly = mean(r_p$qalys) - mean(r_u$qalys)
+    )
+  }
+  
+  # Automated Reset (No more hardcoding!)
+  prob_adr    <<- ref_prob_adr
+  cost_params <<- ref_cost_params
+  utility_params <<- ref_utility
+  
+  bind_rows(psa_out)
+}
+
+# Run PSA
+psa_df <- run_psa(n_iter = 1000, subsample = 200)
+```
+
+# PHASE 6B: VISUALISATION (ONCOLOGY 6-GENE)
+
+```{r}
+plot_ce_plane <- function(psa_df) {
+  library(ggplot2)
+  # Dynamic WTP line positioning
+  max_qaly <- max(psa_df$delta_qaly)
+  max_cost <- max(psa_df$delta_cost)
+  
+  ggplot(psa_df, aes(x = delta_qaly, y = delta_cost)) +
+    geom_point(alpha = 0.25, color = "#2563EB", size = 0.9) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+    # Reference line for WTP Threshold
+    geom_abline(slope = wtp_threshold, intercept = 0,
+                color = "#DC2626", linetype = "dotted", linewidth = 0.8) +
+    labs(
+      title    = "Cost-Effectiveness Plane: 6-Gene Oncology Panel vs Untested",
+      subtitle = paste0(nrow(psa_df), " PSA iterations | WTP Threshold = EUR ", 
+                        format(wtp_threshold, big.mark=","), "/QALY"),
+      x = "Incremental QALYs",
+      y = "Incremental Cost (EUR)"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(plot.title = element_text(face = "bold"))
+}
+
+plot_ceac <- function(psa_df, wtp_range = seq(0, 100000, by = 2500)) {
+  library(ggplot2)
+  ceac <- map_dfr(wtp_range, function(wtp) {
+    data.frame(
+      WTP  = wtp,
+      Prob = mean(psa_df$delta_qaly * wtp - psa_df$delta_cost > 0)
+    )
+  })
+  
+  # Find WTP where 50% probability is reached
+  wtp_50 <- ceac$WTP[which.min(abs(ceac$Prob - 0.50))]
+  
+  ggplot(ceac, aes(x = WTP / 1000, y = Prob)) +
+    geom_line(color = "#059669", linewidth = 1.3) +
+    geom_hline(yintercept = 0.50, linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = wtp_threshold / 1000,
+               linetype = "dotted", color = "#DC2626") +
+    scale_y_continuous(labels = scales::percent_format(accuracy = 1), limits = c(0, 1)) +
+    scale_x_continuous(labels = function(x) paste0("€", x, "k")) +
+    labs(
+      title    = "Cost-Effectiveness Acceptability Curve (CEAC)",
+      subtitle = "6-Gene Oncology Panel vs Untested",
+      x        = "Willingness-to-Pay Threshold (EUR/QALY)",
+      y        = "Probability Cost-Effective"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(plot.title = element_text(face = "bold"))
+}
+```
+
+```{r}
+# 1. Generate and display the Cost-Effectiveness Plane
+ce_plot <- plot_ce_plane(psa_df)
+print(ce_plot) 
+
+# 2. Generate and display the Acceptability Curve
+ceac_plot <- plot_ceac(psa_df)
+print(ceac_plot)
+
+# 3. Export for your Thesis (High-resolution PNGs)
+ggsave("CE_Plane_Oncology_6Gene.png", ce_plot, width = 8, height = 6, dpi = 300)
+ggsave("CEAC_Oncology_6Gene.png", ceac_plot, width = 8, height = 6, dpi = 300)
+
+cat("\n=== VISUALISATIONS GENERATED AND SAVED TO PROJECT FOLDER ===\n")
+```
