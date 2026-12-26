@@ -104,6 +104,9 @@ argued *that* universal screening is biologically necessary; the economic analys
 asks whether it is *payable*, using the same 161,330-record cohort as the patient
 population for a lifetime microsimulation.
 
+> **Work in progress:** the R microsimulation (stage 6b, `hesim`) is not finished.
+> Its code is included for transparency, and no results from it should be cited.
+
 ---
 
 ## Repository layout
@@ -116,7 +119,7 @@ population for a lifetime microsimulation.
 ├── 05_visualisation/           R — ggplot2 / ggalluvial figure scripts
 ├── 06_economic_analysis/
 │   ├── python_heor/            Break-even & sensitivity model (payer vs. society)
-│   └── r_microsimulation/      hesim individual-level state-transition models + PSA
+│   └── r_microsimulation/      hesim state-transition models (unfinished)
 ├── notebooks/                  The single merged notebook as submitted
 ├── data/
 │   ├── reference/clinpgx/      CPIC/ClinPGx Level 1A gene–drug annotations (versioned)
